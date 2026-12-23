@@ -21,7 +21,7 @@
 ## 快速开始
 
 ```bash
-git clone https://github.com/zyc18359076247-collab/agent-bridge-mac.git
+git clone https://github.com/luluzuimei/agent-bridge-mac.git
 cd agent-bridge-mac
 ./install-autostart.sh /Users/你的用户名
 ```
