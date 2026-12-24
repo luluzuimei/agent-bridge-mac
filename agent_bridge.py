@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
-"""Muse -> Mac coding-agent bridge (Codex / CodeBuddy / DeepSeek Harness). Stdlib only.
+"""Muse -> Mac coding-agent bridge (Codex / CodeBuddy / dsh / Grok / Gemini / Antigravity). Stdlib only.
 
 Binds 127.0.0.1 only; expose via a tunnel you control.
 Auth: Bearer token from ~/.agent-bridge/token (created once, chmod 600).
 Tasks may only run inside --root directories given at startup.
 """
-import argparse, base64, json, os, re, secrets, shutil, signal, subprocess, sys, threading, time, uuid
+import argparse, base64, json, os, re, secrets, shutil, signal, sqlite3, subprocess, sys, threading, time, uuid
+from datetime import datetime
 from urllib.parse import urlparse, parse_qs, unquote
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -15,7 +16,110 @@ TASKS_DIR = HOME / "tasks"
 TOKEN_FILE = HOME / "token"
 MAX_PROMPT = 200_000
 SANDBOXES = {"read-only", "workspace-write", "full"}
-AGENTS = {"codex", "codebuddy", "dsh"}
+AGENT_ORDER = ("codex", "codebuddy", "dsh", "grok", "gemini", "antigravity")
+AGENTS = set(AGENT_ORDER)
+AGENT_ALIASES = {"agy": "antigravity"}
+AGENT_BINS = {
+    "codex": ("codex",),
+    "codebuddy": ("codebuddy", "cbc"),
+    "dsh": ("dsh",),
+    "grok": ("grok",),
+    "gemini": ("gemini",),
+    "antigravity": ("agy",),
+}
+AGENT_FALLBACK_PATHS = {
+    "grok": [Path.home() / ".local" / "bin" / "grok"],
+    "gemini": [Path("/opt/homebrew/bin/gemini")],
+    "antigravity": [Path("/opt/homebrew/bin/agy"), Path.home() / ".local" / "bin" / "agy"],
+}
+# Where each agent's conversation actually lives / is visible. Kept factual so the
+# caller knows whether a bridge task will show up in an app, a CLI, or only on disk.
+AGENT_VISIBILITY = {
+    "codex": "Codex app (app-server thread) + ~/.codex/sessions",
+    "codebuddy": "CodeBuddy CLI session store (~/.codebuddy/projects|sessions); no desktop app thread sync",
+    "dsh": "DSH GUI workspace (default-workspace) + ~/.dsh/sessions",
+    "grok": "Grok CLI session store (~/.grok/sessions/<encoded-cwd>/<session-id>); visible to `grok sessions list` and `/resume`; no separate desktop app thread sync",
+    "gemini": "Gemini CLI session store (~/.gemini/tmp/<project>/chats/session-*.jsonl); visible via `gemini --list-sessions` / `-r`; not a desktop app conversation",
+    "antigravity": "agy CLI conversation store (~/.gemini/antigravity-cli + ~/.gemini/antigravity); print-mode sessions may not appear in `agy conversations list` or the Antigravity desktop app unless include-headless is enabled",
+}
+
+def canonical_agent(name):
+    n = (name or "codex").strip().lower()
+    return AGENT_ALIASES.get(n, n)
+
+def agent_exe(name):
+    name = canonical_agent(name)
+    for cand in AGENT_BINS.get(name, (name,)):
+        exe = shutil.which(cand)
+        if exe:
+            return exe
+    for p in AGENT_FALLBACK_PATHS.get(name, []):
+        try:
+            if p.exists() and os.access(p, os.X_OK):
+                return str(p)
+        except Exception:
+            pass
+    return None
+
+def redact_secrets(s):
+    s = str(s or "")
+    s = re.sub(r"(?i)(bearer\s+)[A-Za-z0-9._~+/=-]+", r"\1<redacted>", s)
+    s = re.sub(r"\b(AIza[0-9A-Za-z_\-]{8,}|sk-[A-Za-z0-9_\-]{8,}|xai-[A-Za-z0-9_\-]{8,}|gh[opsu]_[A-Za-z0-9_]{8,}|github_pat_[A-Za-z0-9_]{8,})\b", "<redacted>", s)
+    return s
+
+def normalize_usage(u):
+    if not isinstance(u, dict):
+        return u
+    out = dict(u)
+    if "input_tokens" not in out:
+        if "inputTokens" in out:
+            out["input_tokens"] = out["inputTokens"]
+        elif isinstance(out.get("input"), (int, float)):
+            out["input_tokens"] = out["input"]
+    if "output_tokens" not in out:
+        if "outputTokens" in out:
+            out["output_tokens"] = out["outputTokens"]
+        elif isinstance(out.get("output"), (int, float)):
+            out["output_tokens"] = out["output"]
+    if "total_tokens" not in out and isinstance(out.get("total"), (int, float)):
+        out["total_tokens"] = out["total"]
+    return out
+
+def load_gemini_env(env):
+    """Gemini CLI reads GEMINI_API_KEY from the environment (its ~/.gemini/.env is not
+    auto-loaded by every invocation). Load only known keys from the existing file;
+    values are never logged or stored."""
+    f = Path.home() / ".gemini" / ".env"
+    if not f.is_file():
+        return env
+    allowed = {"GEMINI_API_KEY", "GOOGLE_API_KEY", "GOOGLE_GEMINI_BASE_URL",
+               "GOOGLE_CLOUD_PROJECT", "GOOGLE_CLOUD_LOCATION"}
+    try:
+        for line in f.read_text(errors="replace").splitlines():
+            line = line.strip()
+            if not line or line.startswith("#"):
+                continue
+            if line.startswith("export "):
+                line = line[7:].strip()
+            if "=" not in line:
+                continue
+            k, v = line.split("=", 1)
+            k = k.strip()
+            v = v.strip().strip('"').strip("'")
+            if k in allowed and k not in env and v:
+                env[k] = v
+    except Exception:
+        pass
+    return env
+
+def agent_env(t):
+    env = dict(os.environ)
+    agent = canonical_agent(t.get("agent") or "codex")
+    if agent == "dsh" and (HOME / "dsh-key").exists():
+        env["DEEPSEEK_API_KEY"] = (HOME / "dsh-key").read_text().strip()
+    if agent == "gemini":
+        env = load_gemini_env(env)
+    return env
 
 def load_token():
     HOME.mkdir(parents=True, exist_ok=True)
@@ -58,7 +162,7 @@ def git_changed(cwd):
         return None
 
 def build_cmd(t):
-    agent = t.get("agent") or "codex"
+    agent = canonical_agent(t.get("agent") or "codex")
     if agent == "codex":
         exe = shutil.which("codex")
         if not exe: return None, "codex not found in PATH"
@@ -85,6 +189,50 @@ def build_cmd(t):
         if t.get("resume_thread"): cmd += ["--session-id", t["resume_thread"]]
         if t.get("model"): cmd += ["--model", t["model"]]
         return cmd + ["-"], None
+    if agent == "grok":
+        exe = agent_exe("grok")
+        if not exe: return None, "grok not found in PATH"
+        cmd = [exe, "--output-format", "json"]
+        if t["sandbox"] == "full":
+            cmd += ["--always-approve"]
+        elif t["sandbox"] == "workspace-write":
+            cmd += ["--permission-mode", "acceptEdits"]
+        else:
+            cmd += ["--permission-mode", "plan"]
+        if t.get("model"): cmd += ["-m", t["model"]]
+        if t.get("resume_thread"):
+            cmd += ["-r", t["resume_thread"]]
+        elif t.get("new_session_id"):
+            cmd += ["-s", t["new_session_id"]]
+        # No prompt value after -p => grok reads the prompt from stdin.
+        return cmd + ["-p"], None
+    if agent == "gemini":
+        exe = agent_exe("gemini")
+        if not exe: return None, "gemini not found in PATH"
+        mode = "plan" if t["sandbox"] == "read-only" else (
+            "auto_edit" if t["sandbox"] == "workspace-write" else "yolo")
+        cmd = [exe, "-p", t["prompt"], "--approval-mode", mode,
+               "--output-format", "stream-json", "--skip-trust"]
+        if t.get("resume_thread"):
+            cmd += ["--resume", t["resume_thread"]]
+        elif t.get("new_session_id"):
+            cmd += ["--session-id", t["new_session_id"]]
+        if t.get("model"): cmd += ["-m", t["model"]]
+        return cmd, None
+    if agent == "antigravity":
+        exe = agent_exe("antigravity")
+        if not exe: return None, "agy (antigravity) not found in PATH"
+        cmd = [exe, "--output-format", "json"]
+        if t["sandbox"] == "full":
+            cmd += ["--dangerously-skip-permissions"]
+        elif t["sandbox"] == "workspace-write":
+            cmd += ["--mode", "accept-edits"]
+        else:
+            cmd += ["--mode", "plan"]
+        if t.get("model"): cmd += ["--model", t["model"]]
+        if t.get("resume_thread"):
+            cmd += ["--conversation", t["resume_thread"]]
+        return cmd + ["--print", t["prompt"]], None
     return None, "unknown agent"
 
 
@@ -218,7 +366,9 @@ def register_dsh_session(session_id):
         tmp.replace(f)
 
 def run_task(t):
-    if (t.get("agent") or "codex") == "codex":
+    agent = canonical_agent(t.get("agent") or "codex")
+    t["agent"] = agent
+    if agent == "codex":
         return run_codex_appserver(t)
     cmd, err = build_cmd(t)
     if err:
@@ -227,9 +377,7 @@ def run_task(t):
     t.update(status="running", started_at=now(), command=" ".join(cmd[:-1]))
     save_task(t)
     try:
-        env = dict(os.environ)
-        if (t.get("agent") == "dsh") and (HOME / "dsh-key").exists():
-            env["DEEPSEEK_API_KEY"] = (HOME / "dsh-key").read_text().strip()
+        env = agent_env(t)
         proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                 stderr=subprocess.PIPE, text=True, cwd=t["cwd"],
                                 start_new_session=True, env=env)
@@ -240,13 +388,106 @@ def run_task(t):
     stderr_lines = []
     def drain_err():
         for ln in proc.stderr:
-            stderr_lines.append(ln.rstrip()[:500])
+            stderr_lines.append(redact_secrets(ln.rstrip())[:500])
     threading.Thread(target=drain_err, daemon=True).start()
     try:
-        proc.stdin.write(t["prompt"]); proc.stdin.close()
+        if agent in ("gemini", "antigravity"):
+            # These CLIs take the prompt as an argument; closing stdin avoids
+            # gemini prepending piped stdin to the prompt.
+            proc.stdin.close()
+        else:
+            proc.stdin.write(t["prompt"]); proc.stdin.close()
     except Exception:
         pass
     final = None
+    astream = []
+    raw_lines = []
+
+    def ingest(ev, record=True):
+        nonlocal final
+        if not isinstance(ev, dict):
+            return
+        if record:
+            t.setdefault("events", []).append(ev)
+        for key in ("thread_id", "session_id", "sessionId", "conversation_id", "conversationId"):
+            if isinstance(ev.get(key), str) and ev[key]:
+                t["thread_id"] = ev[key]
+        sess = ev.get("session") or {}
+        if isinstance(sess, dict) and isinstance(sess.get("sessionId"), str) and sess["sessionId"]:
+            t["thread_id"] = sess["sessionId"]
+        item = ev.get("item") or {}
+        if isinstance(item, dict) and item.get("type") == "agent_message" and item.get("text"):
+            final = item["text"]
+        typ = ev.get("type")
+        if typ == "result" and isinstance(ev.get("result"), str):
+            final = ev["result"]
+        if typ == "result":
+            if isinstance(ev.get("stats"), dict):
+                t["usage"] = normalize_usage(ev["stats"])
+            if ev.get("status") == "error":
+                e = ev.get("error")
+                msg = (e.get("message") if isinstance(e, dict) else e) or "error"
+                t["error"] = redact_secrets(str(msg))[:1000]
+        if typ == "error" and ev.get("severity") == "error":
+            t["error"] = redact_secrets(str(ev.get("message") or "error"))[:1000]
+        if typ == "message" and isinstance(ev.get("role"), str):
+            content = ev.get("content")
+            text = content if isinstance(content, str) else extract_text(content)
+            if ev.get("role") == "assistant":
+                if ev.get("delta"):
+                    astream.append(text or "")
+                else:
+                    astream[:] = [text or ""]
+                final = "".join(astream)
+        msg_obj = ev.get("message")
+        if isinstance(msg_obj, dict) and msg_obj.get("role") == "assistant":
+            content = msg_obj.get("content")
+            if isinstance(content, str) and content:
+                final = content
+            elif isinstance(content, list):
+                texts = [c.get("text") for c in content
+                         if isinstance(c, dict) and c.get("text")]
+                if texts:
+                    final = "\n".join(texts)
+        fin = ev.get("final") or {}
+        if isinstance(fin, dict) and fin.get("text"):
+            final = fin["text"]
+        if typ in ("final", "text") and isinstance(ev.get("text"), str) and ev.get("text"):
+            final = ev["text"]
+        if typ == "turn.completed":
+            t["usage"] = normalize_usage(ev.get("usage"))
+        if not typ:
+            # Single JSON object output: grok --output-format json, agy --output-format json.
+            if isinstance(ev.get("text"), str) and ev["text"].strip():
+                final = ev["text"]
+            if isinstance(ev.get("response"), str) and ev["response"].strip():
+                final = ev["response"]
+            if isinstance(ev.get("result"), str) and ev["result"].strip():
+                final = ev["result"]
+            if isinstance(ev.get("usage"), dict):
+                t["usage"] = normalize_usage(ev["usage"])
+            if ev.get("error"):
+                e = ev["error"]
+                msg = e.get("message") if isinstance(e, dict) else e
+                t["error"] = redact_secrets(str(msg))[:1000]
+        if agent == "antigravity":
+            for k in ("response", "text", "output", "answer"):
+                if isinstance(ev.get(k), str) and ev[k].strip():
+                    final = ev[k]
+            if isinstance(ev.get("result"), str) and ev["result"].strip():
+                final = ev["result"]
+            if typ in ("assistant", "final", "done"):
+                for k in ("content", "message", "text", "response"):
+                    if isinstance(ev.get(k), str) and ev[k].strip():
+                        final = ev[k]
+            if typ in (None, "result", "final", "done"):
+                dt = deep_final_text(ev if typ is None else (ev.get("result") or ev))
+                if isinstance(dt, str) and dt.strip():
+                    final = dt
+            if ev.get("error"):
+                e = ev["error"]
+                msg = e.get("message") if isinstance(e, dict) else e
+                t["error"] = redact_secrets(str(msg))[:1000]
     try:
         for line in proc.stdout:
             if time.time() > deadline:
@@ -256,43 +497,42 @@ def run_task(t):
             line = line.strip()
             if not line:
                 continue
+            raw_lines.append(line)
+            if len(raw_lines) > 5000:
+                raw_lines = raw_lines[-5000:]
             try:
                 ev = json.loads(line)
             except Exception:
                 ev = {"type": "raw", "text": line[:1000]}
-            t.setdefault("events", []).append(ev)
-            for key in ("thread_id", "session_id", "sessionId"):
-                if ev.get(key): t["thread_id"] = ev[key]
-            sess = ev.get("session") or {}
-            if isinstance(sess, dict) and sess.get("sessionId"):
-                t["thread_id"] = sess["sessionId"]
-            item = ev.get("item") or {}
-            if item.get("type") == "agent_message" and item.get("text"):
-                final = item["text"]
-            if ev.get("type") == "result" and isinstance(ev.get("result"), str):
-                final = ev["result"]
-            msg = ev.get("message") or {}
-            if isinstance(msg, dict) and msg.get("role") == "assistant":
-                content = msg.get("content")
-                if isinstance(content, str) and content: final = content
-                elif isinstance(content, list):
-                    texts = [c.get("text") for c in content if isinstance(c, dict) and c.get("text")]
-                    if texts: final = "\n".join(texts)
-            fin = ev.get("final") or {}
-            if isinstance(fin, dict) and fin.get("text"): final = fin["text"]
-            if ev.get("type") in ("final", "text") and ev.get("text"): final = ev["text"]
-            if ev.get("type") == "turn.completed":
-                t["usage"] = ev.get("usage")
+            ingest(ev)
             save_task({k: v for k, v in t.items() if k != "proc"})
         proc.wait(timeout=30)
     except Exception as e:
-        t["error"] = str(e)
+        t["error"] = redact_secrets(str(e))
+    if final is None and raw_lines and agent in ("grok", "gemini", "antigravity"):
+        buf = "\n".join(raw_lines).strip()
+        if buf:
+            try:
+                obj = json.loads(buf)
+                if isinstance(obj, list):
+                    for o in obj:
+                        ingest(o, record=False)
+                else:
+                    ingest(obj, record=False)
+            except Exception:
+                pass
+            if final is None and agent == "antigravity":
+                for ln in reversed(raw_lines):
+                    s = ln.strip()
+                    if s and not s.startswith("{") and not s.startswith("}"):
+                        final = s[:8000]
+                        break
     rc = proc.returncode
     if t.get("cancelled"):
         t["status"] = "cancelled"
     elif t.get("error") == "timeout":
         t["status"] = "timeout"
-    elif rc == 0:
+    elif rc == 0 and not t.get("error"):
         t["status"] = "done"
     else:
         t["status"] = "failed"
@@ -300,7 +540,9 @@ def run_task(t):
             t["error"] = "\n".join(stderr_lines[-20:]) or f"exit code {rc}"
     t.update(exit_code=rc, final=final, finished_at=now(),
              git_changed=git_changed(t["cwd"]))
-    if t.get("agent") == "dsh":
+    if t.get("status") == "done" and not t.get("thread_id") and t.get("new_session_id"):
+        t["thread_id"] = t["new_session_id"]
+    if agent == "dsh":
         register_dsh_session(t.get("thread_id"))
     t.pop("proc", None)
     save_task(t)
@@ -338,7 +580,12 @@ SESSION_DIRS = {
     "codebuddy": [Path.home() / ".codebuddy" / "projects",
                   Path.home() / ".codebuddy" / "sessions"],
     "dsh": [Path.home() / ".dsh" / "sessions", Path.home() / ".dsh" / "profiles"],
+    "gemini": [Path.home() / ".gemini" / "tmp"],
 }
+AGY_DB_DIRS = [Path.home() / ".gemini" / "antigravity" / "conversations",
+               Path.home() / ".gemini" / "antigravity-cli" / "conversations"]
+AGY_SUMMARY_DBS = [Path.home() / ".gemini" / "antigravity-cli" / "conversation_summaries.db",
+                   Path.home() / ".gemini" / "antigravity" / "conversation_summaries.db"]
 UUID_RE = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", re.I)
 
 def session_files(agent):
@@ -366,6 +613,32 @@ def extract_text(content):
                 parts.append(c)
         return "\n".join(parts)
     return ""
+
+def deep_final_text(obj, depth=0):
+    if depth > 4:
+        return None
+    if isinstance(obj, str):
+        return obj if obj.strip() else None
+    if isinstance(obj, dict):
+        for k in ("response", "result", "text", "output", "answer", "final", "content", "message"):
+            if k not in obj:
+                continue
+            v = obj[k]
+            if isinstance(v, str) and v.strip():
+                return v
+            if isinstance(v, list):
+                t = extract_text(v)
+                if t.strip():
+                    return t
+            if isinstance(v, dict):
+                r = deep_final_text(v, depth + 1)
+                if r:
+                    return r
+    if isinstance(obj, list):
+        t = extract_text(obj)
+        if t.strip():
+            return t
+    return None
 
 
 def walk_messages(node, out, depth=0):
@@ -421,6 +694,8 @@ def parse_session(agent, path, max_messages=200):
             msg = ev.get("message") if isinstance(ev.get("message"), dict) else {}
             role = ev["type"]
             text = extract_text(msg.get("content") or ev.get("content") or ev.get("text"))
+        elif ev.get("type") == "gemini":
+            role, text = "assistant", extract_text(ev.get("content") or ev.get("text"))
         elif ev.get("type") == "event_msg" and payload.get("type") in ("user_message", "agent_message"):
             role = "user" if payload["type"] == "user_message" else "assistant"
             text = payload.get("message") or ""
@@ -433,6 +708,10 @@ def parse_session(agent, path, max_messages=200):
     return sid, messages[-max_messages:]
 
 def list_sessions(agent, limit=30):
+    if agent == "grok":
+        return list_grok_sessions(limit)
+    if agent == "antigravity":
+        return list_antigravity_sessions(limit)
     items = []
     for f in session_files(agent)[:200]:
         sid, msgs = parse_session(agent, f, max_messages=20)
@@ -448,6 +727,10 @@ def list_sessions(agent, limit=30):
     return items
 
 def read_session(agent, session_id):
+    if agent == "grok":
+        return read_grok_session(session_id)
+    if agent == "antigravity":
+        return read_antigravity_session(session_id)
     for f in session_files(agent)[:500]:
         if session_id in f.name:
             sid, msgs = parse_session(agent, f)
@@ -456,6 +739,301 @@ def read_session(agent, session_id):
         sid, msgs = parse_session(agent, f)
         if sid == session_id:
             return {"agent": agent, "session_id": sid, "messages": msgs}
+    return None
+
+
+# --- Grok sessions (~/.grok/sessions/<encoded-cwd>/<session-id>/{summary.json,updates.jsonl,chat_history.jsonl}) ---
+def _grok_session_dirs():
+    base = Path.home() / ".grok" / "sessions"
+    dirs = []
+    if base.is_dir():
+        try:
+            for summary in base.rglob("summary.json"):
+                d = summary.parent
+                if "subagents" in d.parts:
+                    continue
+                dirs.append(d)
+        except Exception:
+            pass
+    def mtime(d):
+        best = 0
+        for n in ("summary.json", "updates.jsonl", "chat_history.jsonl", "signals.json"):
+            f = d / n
+            try:
+                if f.exists():
+                    best = max(best, f.stat().st_mtime)
+            except Exception:
+                pass
+        return best
+    return sorted(dirs, key=mtime, reverse=True)
+
+def _grok_extract(ev):
+    if not isinstance(ev, dict):
+        return None, None, False
+    payload = ev.get("payload") if isinstance(ev.get("payload"), dict) else {}
+    typ = ev.get("sessionUpdate") or ev.get("type") or payload.get("sessionUpdate") or payload.get("type")
+    role = ev.get("role") or payload.get("role")
+    chunk = False
+    if isinstance(typ, str):
+        tl = typ.lower()
+        if "thought" in tl:
+            return None, None, False
+        if "user" in tl and ("message" in tl or "chunk" in tl or "prompt" in tl):
+            role, chunk = "user", "chunk" in tl
+        elif ("agent" in tl or "assistant" in tl) and ("message" in tl or "chunk" in tl or tl in ("assistant", "assistant_message")):
+            role, chunk = "assistant", "chunk" in tl
+    if role not in ("user", "assistant"):
+        msg = ev.get("message") if isinstance(ev.get("message"), dict) else {}
+        if msg.get("role") in ("user", "assistant"):
+            role = msg["role"]
+    if role not in ("user", "assistant"):
+        return None, None, False
+    content = ev.get("content")
+    if content is None:
+        content = ev.get("text")
+    if content is None:
+        content = ev.get("delta")
+    if content is None:
+        msg = ev.get("message")
+        if isinstance(msg, dict):
+            content = msg.get("content") or msg.get("text")
+        elif isinstance(msg, str):
+            content = msg
+    if content is None:
+        content = payload.get("content") or payload.get("text") or payload.get("message")
+    text = content if isinstance(content, str) else extract_text(content)
+    if not text or not text.strip():
+        return None, None, False
+    return role, text.strip(), chunk
+
+def parse_grok_dir(d, max_messages=200):
+    data = {}
+    sf = d / "summary.json"
+    if sf.exists():
+        try:
+            obj = json.loads(sf.read_text(errors="replace"))
+            if isinstance(obj, dict):
+                data = obj
+        except Exception:
+            pass
+    sid = data.get("sessionId") or data.get("session_id") or data.get("id") or d.name
+    msgs = []
+    for fn in ("updates.jsonl", "chat_history.jsonl"):
+        f = d / fn
+        if not f.exists():
+            continue
+        try:
+            lines = f.read_text(errors="replace").splitlines()
+        except Exception:
+            continue
+        cur = []
+        for line in lines:
+            try:
+                ev = json.loads(line)
+            except Exception:
+                continue
+            role, text, chunk = _grok_extract(ev)
+            if not role or not text:
+                continue
+            if chunk and cur and cur[-1]["role"] == role:
+                cur[-1]["text"] = (cur[-1]["text"] + text)[:8000]
+            else:
+                cur.append({"role": role, "text": text[:8000]})
+            if len(cur) > max_messages:
+                cur = cur[-max_messages:]
+        if cur:
+            msgs = cur
+            break
+    return sid, msgs[-max_messages:], data
+
+def list_grok_sessions(limit=30):
+    items = []
+    for d in _grok_session_dirs()[:200]:
+        sid, msgs, data = parse_grok_dir(d, max_messages=20)
+        preview = data.get("title") or data.get("summary") or data.get("preview") or ""
+        if not isinstance(preview, str):
+            preview = str(preview)
+        if not preview:
+            preview = next((m["text"] for m in msgs if m["role"] == "user"), "")
+        mtime = 0
+        for n in ("summary.json", "updates.jsonl", "chat_history.jsonl"):
+            f = d / n
+            try:
+                if f.exists():
+                    mtime = max(mtime, int(f.stat().st_mtime))
+            except Exception:
+                pass
+        items.append({"agent": "grok", "session_id": sid, "file": d.name,
+                      "mtime": mtime, "preview": preview[:200]})
+        if len(items) >= limit:
+            break
+    return items
+
+def read_grok_session(session_id):
+    for d in _grok_session_dirs():
+        sid, msgs, data = parse_grok_dir(d, max_messages=200)
+        if session_id in (d.name, sid):
+            return {"agent": "grok", "session_id": sid, "messages": msgs}
+    return None
+
+
+# --- Antigravity / agy sessions (local conversation sqlite stores) ---
+def _iso_to_epoch(s):
+    if not s:
+        return 0
+    try:
+        return int(datetime.fromisoformat(str(s).replace("Z", "+00:00")).timestamp())
+    except Exception:
+        return 0
+
+def list_antigravity_sessions(limit=30):
+    seen = {}
+    for db in AGY_SUMMARY_DBS:
+        if not db.exists():
+            continue
+        try:
+            con = sqlite3.connect(f"file:{db}?mode=ro", uri=True)
+            rows = con.execute(
+                "select conversation_id, title, preview, step_count, last_modified_time "
+                "from conversation_summaries order by last_modified_time desc").fetchall()
+            con.close()
+        except Exception:
+            continue
+        for cid, title, preview, steps, lm in rows:
+            if not cid:
+                continue
+            mtime = _iso_to_epoch(lm)
+            prev = (title or preview or "")
+            item = {"agent": "antigravity", "session_id": cid, "file": f"{cid}.db",
+                    "mtime": mtime, "preview": str(prev)[:200], "title": str(title or "")}
+            old = seen.get(cid)
+            if old:
+                if not item["preview"] and old.get("preview"):
+                    item["preview"] = old["preview"]
+                if not item["title"] and old.get("title"):
+                    item["title"] = old["title"]
+                if item["mtime"] < old.get("mtime", 0):
+                    item["mtime"] = old["mtime"]
+            seen[cid] = item
+    for d in AGY_DB_DIRS:
+        if not d.is_dir():
+            continue
+        try:
+            for f in d.glob("*.db"):
+                cid = f.stem
+                if cid not in seen:
+                    seen[cid] = {"agent": "antigravity", "session_id": cid,
+                                 "file": f.name, "mtime": int(f.stat().st_mtime),
+                                 "preview": ""}
+        except Exception:
+            pass
+    items = sorted(seen.values(), key=lambda x: x.get("mtime") or 0, reverse=True)
+    return items[:limit]
+
+def _pb_strings(buf, path=(), depth=0, out=None):
+    """Best-effort protobuf wire walker used to extract message text from agy's
+    local conversation sqlite step_payload blobs without depending on its schema."""
+    if out is None:
+        out = []
+    if depth > 5 or not buf:
+        return out
+    i = 0
+    n = len(buf)
+    while i < n:
+        key = 0; shift = 0; ok = False
+        while i < n and shift < 70:
+            c = buf[i]; i += 1
+            key |= (c & 0x7f) << shift; shift += 7
+            if not c & 0x80:
+                ok = True; break
+        if not ok:
+            break
+        wt = key & 7; f = key >> 3
+        if f == 0:
+            break
+        if wt == 0:
+            while i < n and (buf[i] & 0x80):
+                i += 1
+            i += 1
+        elif wt == 1:
+            i += 8
+        elif wt == 5:
+            i += 4
+        elif wt == 2:
+            ln = 0; shift = 0; ok = False
+            while i < n and shift < 70:
+                c = buf[i]; i += 1
+                ln |= (c & 0x7f) << shift; shift += 7
+                if not c & 0x80:
+                    ok = True; break
+            if not ok or ln < 0 or i + ln > n:
+                break
+            v = buf[i:i + ln]; i += ln
+            try:
+                s = v.decode("utf-8")
+                printable = sum(1 for ch in s if ch.isprintable() or ch in "\n\r\t")
+                if len(s) >= 2 and printable / len(s) > 0.85:
+                    out.append((path + (f,), s))
+            except Exception:
+                pass
+            _pb_strings(v, path + (f,), depth + 1, out)
+        else:
+            break
+    return out
+
+def _extract_agy_step_text(payload, step_type):
+    if step_type == 14:
+        role = "user"
+        wanted = [(19, 2)]
+    elif step_type == 15:
+        role = "assistant"
+        wanted = [(20, 1), (20, 8), (20, 2)]
+    else:
+        return None, None
+    strings = _pb_strings(payload)
+    cands = []
+    for path, text in strings:
+        for w in wanted:
+            if len(path) >= len(w) and path[-len(w):] == w:
+                cands.append(text)
+                break
+    if not cands:
+        for path, text in strings:
+            if len(text.strip()) < 2:
+                continue
+            if path[:1] == (5,):
+                continue
+            if len(path) >= 2 and path[0] == 19 and path[1] != 2:
+                continue
+            if text.lstrip().startswith("{"):
+                continue
+            if "antigravity" in text and "*" in text:
+                continue
+            cands.append(text)
+    if not cands:
+        return role, None
+    return role, max(cands, key=len).strip()[:8000]
+
+def read_antigravity_session(session_id):
+    for d in AGY_DB_DIRS:
+        p = d / f"{session_id}.db"
+        if not p.exists():
+            continue
+        msgs = []
+        try:
+            con = sqlite3.connect(f"file:{p}?mode=ro", uri=True)
+            rows = con.execute("select step_type, step_payload from steps order by idx").fetchall()
+            con.close()
+            for step_type, payload in rows:
+                if not payload:
+                    continue
+                role, text = _extract_agy_step_text(payload, step_type)
+                if role and text:
+                    msgs.append({"role": role, "text": text})
+        except Exception as e:
+            return {"agent": "antigravity", "session_id": session_id, "messages": [],
+                    "error": redact_secrets(str(e))[:200]}
+        return {"agent": "antigravity", "session_id": session_id, "messages": msgs[-200:]}
     return None
 
 
@@ -478,6 +1056,125 @@ def codex_rate_limits():
                 return {"rate_limits": rl, "session_file": f.name}
     return None
 
+def grok_usage():
+    info = {"source": "grok usage --json (plan) + ~/.grok/sessions/*/signals.json (local)"}
+    exe = agent_exe("grok")
+    if not exe:
+        info.update(available=False, reason="grok not found in PATH")
+    else:
+        r = _run([exe, "usage", "--json"], timeout=15)
+        out = (r.get("out") or "").strip()
+        if r.get("rc") == 0 and out:
+            try:
+                info.update(available=True, plan_usage=json.loads(out))
+            except Exception:
+                info.update(available=True, raw=redact_secrets(out)[:2000])
+        else:
+            msg = (r.get("err") or out or "").strip()
+            info.update(available=False,
+                        reason=redact_secrets(msg)[:1000] or "unknown",
+                        note="Grok CLI currently reports plan quota only inside `grok` via /usage; this command returns an error when it cannot show it here.")
+    dirs = _grok_session_dirs()
+    if dirs:
+        d = dirs[0]
+        latest = {"session_id": d.name}
+        sf = d / "summary.json"
+        if sf.exists():
+            try:
+                obj = json.loads(sf.read_text(errors="replace"))
+                if isinstance(obj, dict):
+                    for k in ("title", "summary", "model", "model_id", "created_at", "updated_at"):
+                        if k in obj:
+                            latest[k] = obj[k]
+            except Exception:
+                pass
+        sig = d / "signals.json"
+        if sig.exists():
+            try:
+                obj = json.loads(sig.read_text(errors="replace"))
+                if isinstance(obj, dict):
+                    latest["signals"] = {k: v for k, v in obj.items()
+                                         if any(w in k.lower() for w in ("token", "cost", "usage", "turn"))}
+            except Exception:
+                pass
+        info["latest_session"] = latest
+    return info
+
+def gemini_usage():
+    auth_type = None
+    try:
+        st = json.loads((Path.home() / ".gemini" / "settings.json").read_text(errors="replace"))
+        auth_type = ((st.get("security") or {}).get("auth") or {}).get("selectedType")
+    except Exception:
+        pass
+    zero = {"input": 0, "output": 0, "cached": 0, "thoughts": 0, "tool": 0, "total": 0}
+    total = dict(zero)
+    per_model = {}
+    sessions = 0
+    latest = None
+    for f in session_files("gemini")[:100]:
+        try:
+            lines = f.read_text(errors="replace").splitlines()
+        except Exception:
+            continue
+        sid = None
+        found = False
+        for line in lines:
+            try:
+                ev = json.loads(line)
+            except Exception:
+                continue
+            if not isinstance(ev, dict):
+                continue
+            if not sid:
+                sid = ev.get("sessionId") or ev.get("session_id")
+            if ev.get("type") != "gemini":
+                continue
+            tok = ev.get("tokens")
+            if not isinstance(tok, dict):
+                continue
+            found = True
+            model = ev.get("model") or "unknown"
+            pm = per_model.setdefault(model, dict(zero))
+            for k in zero:
+                v = tok.get(k)
+                if isinstance(v, (int, float)):
+                    total[k] += int(v)
+                    pm[k] += int(v)
+            if latest is None:
+                latest = {"session_id": sid, "model": model, "tokens": tok, "file": f.name}
+        if found:
+            sessions += 1
+    if auth_type == "gemini-api-key":
+        quota = {"available": False,
+                 "reason": "Gemini CLI is configured with gemini-api-key (API key billing); there is no subscription quota endpoint. /stats token stats are available locally (local_tokens below)."}
+    else:
+        quota = {"available": False,
+                 "reason": "Account quota is only exposed inside interactive `gemini` via /stats (refreshUserQuota); the bridge reports local /stats-equivalent session token stats and does not issue an extra model request."}
+    return {"source": "local Gemini CLI session files (~/.gemini/tmp/*/chats/*.jsonl) + ~/.gemini/settings.json",
+            "auth_type": auth_type,
+            "quota": quota,
+            "local_tokens": {"sessions": sessions, "total": total, "per_model": per_model},
+            "latest_session": latest}
+
+def antigravity_usage():
+    source = "agy usage --output-format json"
+    exe = agent_exe("antigravity")
+    if not exe:
+        return {"available": False, "reason": "agy not found in PATH", "source": source}
+    r = _run([exe, "usage", "--output-format", "json"], timeout=20)
+    out = (r.get("out") or "").strip()
+    if r.get("rc") == 0 and out:
+        try:
+            return {"available": True, "quota": json.loads(out), "source": source}
+        except Exception:
+            return {"available": True, "raw": redact_secrets(out)[:2000], "source": source}
+    msg = (r.get("err") or out or "").strip()
+    return {"available": False,
+            "reason": redact_secrets(msg)[:1000] or f"exit code {r.get('rc')}",
+            "source": source,
+            "note": "agy reads quota from its signed-in Google account; errors here are returned verbatim (sanitized) rather than guessed."}
+
 def usage_summary():
     per_agent = {}
     with LOCK:
@@ -489,7 +1186,11 @@ def usage_summary():
         u = t.get("usage") or {}
         a["input_tokens"] += u.get("input_tokens") or u.get("inputTokens") or 0
         a["output_tokens"] += u.get("output_tokens") or u.get("outputTokens") or 0
-    return {"per_agent_via_bridge": per_agent, "codex": codex_rate_limits()}
+    return {"per_agent_via_bridge": per_agent,
+            "codex": codex_rate_limits(),
+            "grok": grok_usage(),
+            "gemini": gemini_usage(),
+            "antigravity": antigravity_usage()}
 
 
 def archive_orca_sessions():
@@ -730,7 +1431,9 @@ class Handler(BaseHTTPRequestHandler):
             if _pq(parsed0.query).get("t", [""])[0] != TOKEN:
                 return self.send_json(401, {"error": "unauthorized"})
             f = HOME / "screen.jpg"
+            # Downscale+compress: full Retina JPEG ~500KB/frame is slow on 4G.
             _run(["screencapture", "-x", "-t", "jpg", str(f)])
+            _run(["sips", "-Z", "1280", "-s", "formatOptions", "55", str(f)], timeout=10)
             if not f.exists():
                 return self.send_json(500, {"error": "capture failed"})
             data = f.read_bytes()
@@ -768,8 +1471,8 @@ class Handler(BaseHTTPRequestHandler):
             return self.send_json(401, {"error": "unauthorized"})
         if self.path == "/status":
             agents = {}
-            for name in ("codex", "codebuddy", "dsh"):
-                exe = shutil.which(name) or (shutil.which("cbc") if name == "codebuddy" else None)
+            for name in AGENT_ORDER:
+                exe = agent_exe(name)
                 ver = None
                 if exe:
                     try:
@@ -778,7 +1481,8 @@ class Handler(BaseHTTPRequestHandler):
                     except Exception:
                         pass
                 agents[name] = {"path": exe, "version": ver,
-                                "available": bool(exe) or name == "dsh"}
+                                "available": bool(exe) or name == "dsh",
+                                "visibility": AGENT_VISIBILITY.get(name, "")}
             with LOCK:
                 tasks = [public_task(t, 0) for t in TASKS.values()]
             return self.send_json(200, {"ok": True, "agents": agents,
@@ -826,17 +1530,17 @@ class Handler(BaseHTTPRequestHandler):
             return self.send_json(200, usage_summary())
         if parsed.path == "/sessions":
             qs = parse_qs(parsed.query)
-            agent = (qs.get("agent") or [""])[0]
+            agent = canonical_agent((qs.get("agent") or [""])[0]) if (qs.get("agent") or [""])[0] else ""
             limit = min(int((qs.get("limit") or ["30"])[0] or 30), 100)
             if agent:
                 if agent not in AGENTS:
-                    return self.send_json(400, {"error": "agent must be codex, codebuddy or dsh"})
+                    return self.send_json(400, {"error": "agent must be one of: " + ", ".join(AGENT_ORDER)})
                 return self.send_json(200, {"sessions": list_sessions(agent, limit)})
             return self.send_json(200, {"sessions": sum((list_sessions(a, limit) for a in sorted(AGENTS)), [])})
         if parsed.path.startswith("/sessions/"):
             parts = parsed.path.split("/")
-            if len(parts) == 4 and parts[2] in AGENTS:
-                found = read_session(parts[2], unquote(parts[3]))
+            if len(parts) == 4 and canonical_agent(parts[2]) in AGENTS:
+                found = read_session(canonical_agent(parts[2]), unquote(parts[3]))
                 if found:
                     return self.send_json(200, found)
                 return self.send_json(404, {"error": "session not found"})
@@ -870,20 +1574,22 @@ class Handler(BaseHTTPRequestHandler):
             prompt = (data.get("prompt") or "").strip()
             cwd = allowed_cwd(data.get("cwd") or "")
             sandbox = data.get("sandbox") or "full"
-            agent = data.get("agent") or "codex"
+            agent = canonical_agent(data.get("agent") or "codex")
             if agent not in AGENTS:
-                return self.send_json(400, {"error": "agent must be codex, codebuddy or dsh"})
+                return self.send_json(400, {"error": "agent must be one of: " + ", ".join(AGENT_ORDER)})
             if not prompt or len(prompt) > MAX_PROMPT:
                 return self.send_json(400, {"error": "prompt required (max 200k chars)"})
             if not cwd:
                 return self.send_json(400, {"error": "cwd must be inside an allowed root",
                                             "roots": [str(r) for r in ROOTS]})
             if sandbox not in SANDBOXES:
-                return self.send_json(400, {"error": "sandbox must be read-only or workspace-write"})
+                return self.send_json(400, {"error": "sandbox must be read-only, workspace-write or full"})
             t = {"id": uuid.uuid4().hex[:12], "status": "queued", "agent": agent, "prompt": prompt,
                  "cwd": cwd, "sandbox": sandbox, "model": data.get("model"),
                  "timeout_s": min(int(data.get("timeout_s") or 1800), 7200),
                  "created_at": now(), "events": []}
+            if agent in ("grok", "gemini"):
+                t["new_session_id"] = str(uuid.uuid4())
             with LOCK:
                 TASKS[t["id"]] = t; QUEUE.append(t)
             save_task(t); ensure_worker()
@@ -912,7 +1618,7 @@ class Handler(BaseHTTPRequestHandler):
                 prompt = (data.get("prompt") or "").strip()
                 if not prompt:
                     return self.send_json(400, {"error": "prompt required"})
-                nt = {"id": uuid.uuid4().hex[:12], "status": "queued", "agent": t.get("agent") or "codex", "prompt": prompt,
+                nt = {"id": uuid.uuid4().hex[:12], "status": "queued", "agent": canonical_agent(t.get("agent") or "codex"), "prompt": prompt,
                       "cwd": t["cwd"], "sandbox": t["sandbox"], "model": t.get("model"),
                       "timeout_s": min(int(data.get("timeout_s") or 1800), 7200),
                       "created_at": now(), "events": [],
