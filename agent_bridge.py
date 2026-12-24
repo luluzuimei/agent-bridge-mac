@@ -571,7 +571,121 @@ def mac_action(action, data):
     if action == "exec":
         cmd = data.get("command") or ""
         return {"ok": True, **_run(["/bin/zsh", "-lc", cmd], timeout=int(data.get("timeout", 60)))}
+    if action in ("click", "double_click", "right_click", "move", "drag", "scroll", "type", "key"):
+        # Mouse/keyboard control via Quartz CGEvent (needs Accessibility permission
+        # for the bridge process; screenshot needs Screen Recording).
+        script = r'''
+import sys, json, time
+try:
+    import Quartz
+except ImportError:
+    print(json.dumps({"ok": False, "error": "pyobjc Quartz not available"})); sys.exit(0)
+d = json.loads(sys.argv[1]); act = d["action"]
+def pt(x, y): return Quartz.CGPointMake(float(x), float(y))
+def mouse(kind, x, y, btn=Quartz.kCGMouseButtonLeft):
+    e = Quartz.CGEventCreateMouseEvent(None, kind, pt(x, y), btn)
+    Quartz.CGEventPost(Quartz.kCGHIDEventTap, e)
+x, y = d.get("x", 0), d.get("y", 0)
+if act == "move":
+    mouse(Quartz.kCGEventMouseMoved, x, y)
+elif act in ("click", "double_click", "right_click"):
+    btn = Quartz.kCGMouseButtonRight if act == "right_click" else Quartz.kCGMouseButtonLeft
+    down = Quartz.kCGEventRightMouseDown if act == "right_click" else Quartz.kCGEventLeftMouseDown
+    up = Quartz.kCGEventRightMouseUp if act == "right_click" else Quartz.kCGEventLeftMouseUp
+    n = 2 if act == "double_click" else 1
+    for i in range(n):
+        e = Quartz.CGEventCreateMouseEvent(None, down, pt(x, y), btn)
+        Quartz.CGEventSetIntegerValueField(e, Quartz.kCGMouseEventClickState, i + 1)
+        Quartz.CGEventPost(Quartz.kCGHIDEventTap, e)
+        e = Quartz.CGEventCreateMouseEvent(None, up, pt(x, y), btn)
+        Quartz.CGEventSetIntegerValueField(e, Quartz.kCGMouseEventClickState, i + 1)
+        Quartz.CGEventPost(Quartz.kCGHIDEventTap, e)
+        time.sleep(0.08)
+elif act == "drag":
+    x2, y2 = d.get("x2", x), d.get("y2", y)
+    mouse(Quartz.kCGEventLeftMouseDown, x, y)
+    steps = 20
+    for i in range(1, steps + 1):
+        mouse(Quartz.kCGEventLeftMouseDragged, x + (x2 - x) * i / steps, y + (y2 - y) * i / steps)
+        time.sleep(0.02)
+    mouse(Quartz.kCGEventLeftMouseUp, x2, y2)
+elif act == "scroll":
+    e = Quartz.CGEventCreateScrollWheelEvent(None, Quartz.kCGScrollEventUnitLine, 2,
+                                             int(d.get("dy", 0)), int(d.get("dx", 0)))
+    Quartz.CGEventPost(Quartz.kCGHIDEventTap, e)
+elif act == "type":
+    for ch in d.get("text", ""):
+        for down in (True, False):
+            e = Quartz.CGEventCreateKeyboardEvent(None, 0, down)
+            Quartz.CGEventKeyboardSetUnicodeString(e, len(ch), ch)
+            Quartz.CGEventPost(Quartz.kCGHIDEventTap, e)
+        time.sleep(0.01)
+elif act == "key":
+    # keycode + optional modifiers list: cmd/shift/alt/ctrl
+    flags = 0
+    for m in d.get("modifiers", []):
+        flags |= {"cmd": Quartz.kCGEventFlagMaskCommand, "shift": Quartz.kCGEventFlagMaskShift,
+                  "alt": Quartz.kCGEventFlagMaskAlternate, "ctrl": Quartz.kCGEventFlagMaskControl}[m]
+    for down in (True, False):
+        e = Quartz.CGEventCreateKeyboardEvent(None, int(d["keycode"]), down)
+        Quartz.CGEventSetFlags(e, flags)
+        Quartz.CGEventPost(Quartz.kCGHIDEventTap, e)
+print(json.dumps({"ok": True, "action": act}))
+'''
+        payload = json.dumps({"action": action, **data})
+        py = str(HOME / "venv" / "bin" / "python")
+        if not Path(py).exists():
+            py = "/usr/bin/python3"
+        r = _run([py, "-c", script, payload], timeout=30)
+        try:
+            return json.loads(r["out"].strip().splitlines()[-1])
+        except Exception:
+            return {"ok": False, **r}
     return {"ok": False, "error": "unknown action"}
+
+SCREEN_HTML = """<!doctype html><html><head><meta charset=utf-8>
+<meta name=viewport content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
+<title>Mac 实时屏幕</title><style>
+body{margin:0;background:#111;color:#eee;font-family:-apple-system,sans-serif}
+#wrap{position:relative}img{width:100%;display:block;touch-action:none}
+#bar{position:fixed;bottom:0;left:0;right:0;background:rgba(20,20,20,.92);padding:8px;display:flex;gap:6px;flex-wrap:wrap}
+button,input{font-size:15px;padding:8px 10px;border-radius:8px;border:1px solid #444;background:#222;color:#eee}
+input{flex:1;min-width:120px}#dot{position:absolute;width:18px;height:18px;border:2px solid #ff0;border-radius:50%;pointer-events:none;display:none;transform:translate(-50%,-50%)}
+</style></head><body><div id=wrap><img id=scr src="stream?t=__TOKEN__"><div id=dot></div></div>
+<div id=bar><input id=txt placeholder="输入文字回车发送">
+<button onclick="key(36)">回车</button><button onclick="key(53)">Esc</button>
+<button onclick="key(48)">Tab</button><button onclick="key(51)">退格</button>
+<button onclick="key(8,[&#39;cmd&#39;])">⌘C</button><button onclick="key(9,[&#39;cmd&#39;])">⌘V</button>
+<button onclick="scrollBy2(-5)">↑滚</button><button onclick="scrollBy2(5)">↓滚</button></div>
+<script>
+const T="__TOKEN__",img=document.getElementById("scr"),dot=document.getElementById("dot");
+let mode="click",polling=false;
+async function poll(){if(polling)return;polling=true;
+ while(true){try{const r=await fetch("frame?t="+T+"&_="+Date.now());
+  if(r.ok){const b=await r.blob();const u=URL.createObjectURL(b);
+   img.onload=()=>URL.revokeObjectURL(u);img.src=u;}}catch(e){}
+  await new Promise(s=>setTimeout(s,400));}}
+poll();
+async function act(a,d){await fetch("../admin/mac",{method:"POST",headers:{"Authorization":"Bearer "+T,"Content-Type":"application/json"},body:JSON.stringify({action:a,...d})});}
+function pos(e){const r=img.getBoundingClientRect();const t=e.touches?e.touches[0]:e;
+ return {x:(t.clientX-r.left)/r.width*img.naturalWidth/2,y:(t.clientY-r.top)/r.height*img.naturalHeight/2,
+         px:t.clientX-r.left,py:t.clientY-r.top};}
+let down=null,downT=0;
+img.addEventListener("touchstart",e=>{down=pos(e);downT=Date.now();e.preventDefault();},{passive:false});
+img.addEventListener("touchend",e=>{if(!down)return;const p=pos(e.changedTouches?{touches:e.changedTouches}:e);
+ const dt=Date.now()-downT,dist=Math.hypot(p.x-down.x,p.y-down.y);
+ dot.style.display="block";dot.style.left=p.px+"px";dot.style.top=p.py+"px";
+ setTimeout(()=>dot.style.display="none",600);
+ if(dist>15)act("drag",{x:down.x,y:down.y,x2:p.x,y2:p.y});
+ else if(dt>600)act("right_click",{x:p.x,y:p.y});
+ else act("click",{x:p.x,y:p.y});
+ down=null;e.preventDefault();},{passive:false});
+img.addEventListener("dblclick",e=>{const p=pos(e);act("double_click",{x:p.x,y:p.y});});
+function key(c,m){act("key",{keycode:c,modifiers:m||[]});}
+function scrollBy2(dy){act("scroll",{dy:dy,dx:0});}
+document.getElementById("txt").addEventListener("keydown",e=>{
+ if(e.key==="Enter"){act("type",{text:e.target.value});e.target.value="";}});
+</script></body></html>"""
 
 class Handler(BaseHTTPRequestHandler):
     def log_message(self, *a):
@@ -596,6 +710,60 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         if self.path == "/health":
             return self.send_json(200, {"ok": True, "service": "agent-bridge"})
+        parsed0 = urlparse(self.path)
+        if parsed0.path in ("/screen", "/screen/"):
+            # Live screen page (token in query, since browsers can't set headers).
+            # MJPEG stream + tap-to-click; reference: RustDesk-style capture+inject.
+            from urllib.parse import parse_qs as _pq
+            if _pq(parsed0.query).get("t", [""])[0] != TOKEN:
+                return self.send_json(401, {"error": "unauthorized"})
+            html = SCREEN_HTML.replace("__TOKEN__", TOKEN)
+            body = html.encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
+        if parsed0.path == "/screen/frame":
+            from urllib.parse import parse_qs as _pq
+            if _pq(parsed0.query).get("t", [""])[0] != TOKEN:
+                return self.send_json(401, {"error": "unauthorized"})
+            f = HOME / "screen.jpg"
+            _run(["screencapture", "-x", "-t", "jpg", str(f)])
+            if not f.exists():
+                return self.send_json(500, {"error": "capture failed"})
+            data = f.read_bytes()
+            self.send_response(200)
+            self.send_header("Content-Type", "image/jpeg")
+            self.send_header("Content-Length", str(len(data)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(data)
+            return
+        if parsed0.path == "/screen/stream":
+            from urllib.parse import parse_qs as _pq
+            if _pq(parsed0.query).get("t", [""])[0] != TOKEN:
+                return self.send_json(401, {"error": "unauthorized"})
+            self.send_response(200)
+            self.send_header("Content-Type", "multipart/x-mixed-replace; boundary=frame")
+            self.send_header("Cache-Control", "no-cache")
+            self.end_headers()
+            f = HOME / "screen.jpg"
+            try:
+                while True:
+                    _run(["screencapture", "-x", "-t", "jpg", str(f)])
+                    if f.exists():
+                        data = f.read_bytes()
+                        self.wfile.write(b"--frame\r\nContent-Type: image/jpeg\r\n"
+                                         b"Content-Length: " + str(len(data)).encode() + b"\r\n\r\n")
+                        self.wfile.write(data)
+                        self.wfile.write(b"\r\n")
+                        self.wfile.flush()
+                    time.sleep(0.35)
+            except (BrokenPipeError, ConnectionResetError):
+                pass
+            return
         if not self.authed():
             return self.send_json(401, {"error": "unauthorized"})
         if self.path == "/status":
