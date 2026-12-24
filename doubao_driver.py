@@ -986,9 +986,10 @@ def do_usage():
                         cf.CFRelease(web)
                     vals = [norm(n["value"]) for n in nodes if n["role"] == "AXStaticText" and norm(n["value"])]
                     for v in vals:
-                        if len(v) > 40:
+                        if len(v) > 20 or v.startswith(("：", ":")):
                             continue
-                        if any(k in v for k in ("额度", "免费体验", "签到", "会员", "升级")):
+                        if v in ("免费体验", "今日签到领 200 额度", "额度可用于完成工作任务") or \
+                           ("签到" in v and "额度" in v) or "免费体验" in v:
                             if v not in hints:
                                 hints.append(v)
             finally:
