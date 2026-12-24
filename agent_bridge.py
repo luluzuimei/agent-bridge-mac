@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
-"""Muse -> Mac coding-agent bridge (Codex / CodeBuddy / dsh / Grok / Gemini / Antigravity). Stdlib only.
+"""Muse -> Mac coding-agent bridge (Codex / CodeBuddy / dsh / Grok / Gemini / Antigravity / Doubao / Claude). Stdlib only.
 
 Binds 127.0.0.1 only; expose via a tunnel you control.
 Auth: Bearer token from ~/.agent-bridge/token (created once, chmod 600).
 Tasks may only run inside --root directories given at startup.
 """
-import argparse, base64, json, os, re, secrets, shutil, signal, sqlite3, subprocess, sys, threading, time, uuid
+import argparse, base64, json, os, plistlib, re, secrets, shutil, signal, sqlite3, subprocess, sys, threading, time, uuid
 from datetime import datetime
 from urllib.parse import urlparse, parse_qs, unquote
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -16,7 +16,7 @@ TASKS_DIR = HOME / "tasks"
 TOKEN_FILE = HOME / "token"
 MAX_PROMPT = 200_000
 SANDBOXES = {"read-only", "workspace-write", "full"}
-AGENT_ORDER = ("codex", "codebuddy", "dsh", "grok", "gemini", "antigravity")
+AGENT_ORDER = ("codex", "codebuddy", "dsh", "grok", "gemini", "antigravity", "doubao", "claude")
 AGENTS = set(AGENT_ORDER)
 AGENT_ALIASES = {"agy": "antigravity"}
 AGENT_BINS = {
@@ -26,12 +26,18 @@ AGENT_BINS = {
     "grok": ("grok",),
     "gemini": ("gemini",),
     "antigravity": ("agy",),
+    "claude": ("claude",),
 }
 AGENT_FALLBACK_PATHS = {
     "grok": [Path.home() / ".local" / "bin" / "grok"],
     "gemini": [Path("/opt/homebrew/bin/gemini")],
     "antigravity": [Path("/opt/homebrew/bin/agy"), Path.home() / ".local" / "bin" / "agy"],
+    "claude": [Path.home() / ".local" / "bin" / "claude"],
 }
+DOUBAO_APP_PATHS = [
+    Path("/Applications/Doubao 2.app"),
+    Path("/Applications/Doubao.app"),
+]
 # Where each agent's conversation actually lives / is visible. Kept factual so the
 # caller knows whether a bridge task will show up in an app, a CLI, or only on disk.
 AGENT_VISIBILITY = {
@@ -41,6 +47,8 @@ AGENT_VISIBILITY = {
     "grok": "Grok CLI session store (~/.grok/sessions/<encoded-cwd>/<session-id>); visible to `grok sessions list` and `/resume`; no separate desktop app thread sync",
     "gemini": "Gemini CLI session store (~/.gemini/tmp/<project>/chats/session-*.jsonl); visible via `gemini --list-sessions` / `-r`; not a desktop app conversation",
     "antigravity": "agy CLI conversation store (~/.gemini/antigravity-cli + ~/.gemini/antigravity); print-mode sessions may not appear in `agy conversations list` or the Antigravity desktop app unless include-headless is enabled",
+    "doubao": "Doubao desktop app (豆包 / Doubao 2.app) via macOS Accessibility UI automation; conversations appear in the app sidebar; consumer app has no official CLI/API",
+    "claude": "Claude Code CLI session store (~/.claude/projects/<encoded-cwd>/<session-id>.jsonl); visible via `claude --resume`; Claude Desktop app chats are separate",
 }
 
 def canonical_agent(name):
@@ -59,6 +67,37 @@ def agent_exe(name):
                 return str(p)
         except Exception:
             pass
+    return None
+
+def doubao_app_path():
+    for p in DOUBAO_APP_PATHS:
+        if p.exists():
+            return str(p)
+    return None
+
+def doubao_app_version(app_path):
+    if not app_path:
+        return None
+    try:
+        with open(Path(app_path) / "Contents" / "Info.plist", "rb") as f:
+            d = plistlib.load(f)
+        return d.get("CFBundleShortVersionString")
+    except Exception:
+        return None
+
+def doubao_driver_path():
+    here = Path(__file__).resolve().parent / "doubao_driver.py"
+    if here.is_file():
+        return str(here)
+    alt = HOME / "app" / "doubao_driver.py"
+    if alt.is_file():
+        return str(alt)
+    return None
+
+def doubao_python():
+    for p in (HOME / "venv" / "bin" / "python", Path("/usr/bin/python3")):
+        if p.exists():
+            return str(p)
     return None
 
 def redact_secrets(s):
@@ -233,6 +272,39 @@ def build_cmd(t):
         if t.get("resume_thread"):
             cmd += ["--conversation", t["resume_thread"]]
         return cmd + ["--print", t["prompt"]], None
+    if agent == "claude":
+        exe = agent_exe("claude")
+        if not exe: return None, "claude (Claude Code CLI) not found in PATH; install/point ~/.local/bin/claude to the CLI"
+        mode = "bypassPermissions" if t["sandbox"] == "full" else (
+            "acceptEdits" if t["sandbox"] == "workspace-write" else "plan")
+        cmd = [exe, "-p", "--output-format", "stream-json", "--verbose",
+               "--permission-mode", mode]
+        if t["sandbox"] == "full":
+            cmd += ["--dangerously-skip-permissions"]
+        if t.get("model"): cmd += ["--model", t["model"]]
+        if t.get("resume_thread"):
+            cmd += ["--resume", t["resume_thread"]]
+        elif t.get("new_session_id"):
+            cmd += ["--session-id", t["new_session_id"]]
+        # Prompt is sent via stdin (no prompt positional); Claude Code reads stdin with -p.
+        return cmd, None
+    if agent == "doubao":
+        drv = doubao_driver_path()
+        py = doubao_python()
+        if not drv:
+            return None, "doubao_driver.py not found next to agent_bridge.py (deploy helper file too)"
+        if not py:
+            return None, "python interpreter for Doubao GUI driver not found"
+        if not doubao_app_path():
+            return None, "Doubao desktop app not installed (expected /Applications/Doubao 2.app or Doubao.app)"
+        sid = t.get("resume_thread") or t.get("new_session_id") or str(uuid.uuid4())
+        cmd = [py, drv, "task", "--cwd", t["cwd"],
+               "--timeout", str(int(t.get("timeout_s", 1800)))]
+        if t.get("resume_thread"):
+            cmd += ["--resume", sid]
+        else:
+            cmd += ["--session-id", sid]
+        return cmd, None
     return None, "unknown agent"
 
 
@@ -396,7 +468,12 @@ def run_task(t):
             # gemini prepending piped stdin to the prompt.
             proc.stdin.close()
         else:
-            proc.stdin.write(t["prompt"]); proc.stdin.close()
+            payload = t["prompt"]
+            if agent == "doubao":
+                ctx = doubao_memory_context()
+                if ctx:
+                    payload = ctx + "\n\n【用户任务】\n" + payload
+            proc.stdin.write(payload); proc.stdin.close()
     except Exception:
         pass
     final = None
@@ -424,6 +501,10 @@ def run_task(t):
         if typ == "result":
             if isinstance(ev.get("stats"), dict):
                 t["usage"] = normalize_usage(ev["stats"])
+            elif isinstance(ev.get("usage"), dict):
+                t["usage"] = normalize_usage(ev["usage"])
+            if isinstance(ev.get("total_cost_usd"), (int, float)):
+                t["cost_usd"] = ev["total_cost_usd"]
             if ev.get("status") == "error":
                 e = ev.get("error")
                 msg = (e.get("message") if isinstance(e, dict) else e) or "error"
@@ -581,6 +662,7 @@ SESSION_DIRS = {
                   Path.home() / ".codebuddy" / "sessions"],
     "dsh": [Path.home() / ".dsh" / "sessions", Path.home() / ".dsh" / "profiles"],
     "gemini": [Path.home() / ".gemini" / "tmp"],
+    "claude": [Path.home() / ".claude" / "projects"],
 }
 AGY_DB_DIRS = [Path.home() / ".gemini" / "antigravity" / "conversations",
                Path.home() / ".gemini" / "antigravity-cli" / "conversations"]
@@ -712,6 +794,8 @@ def list_sessions(agent, limit=30):
         return list_grok_sessions(limit)
     if agent == "antigravity":
         return list_antigravity_sessions(limit)
+    if agent == "doubao":
+        return list_doubao_sessions(limit)
     items = []
     for f in session_files(agent)[:200]:
         sid, msgs = parse_session(agent, f, max_messages=20)
@@ -731,6 +815,8 @@ def read_session(agent, session_id):
         return read_grok_session(session_id)
     if agent == "antigravity":
         return read_antigravity_session(session_id)
+    if agent == "doubao":
+        return read_doubao_session(session_id)
     for f in session_files(agent)[:500]:
         if session_id in f.name:
             sid, msgs = parse_session(agent, f)
@@ -1175,6 +1261,146 @@ def antigravity_usage():
             "source": source,
             "note": "agy reads quota from its signed-in Google account; errors here are returned verbatim (sanitized) rather than guessed."}
 
+def _doubao_driver_call(args, timeout=20, input_text=None, max_out=2_000_000):
+    drv = doubao_driver_path()
+    py = doubao_python()
+    if not drv or not py:
+        return {"error": "Doubao GUI driver not available"}
+    try:
+        r = subprocess.run([py, drv] + args, input=input_text, capture_output=True,
+                           text=True, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        return {"error": "doubao driver timeout"}
+    except Exception as e:
+        return {"error": redact_secrets(str(e))[:500]}
+    out = (r.stdout or "").strip()
+    if len(out) > max_out:
+        out = out[-max_out:]
+    for line in reversed(out.splitlines()):
+        line = line.strip()
+        if not line.startswith("{"):
+            continue
+        try:
+            obj = json.loads(line)
+            if isinstance(obj, dict):
+                if obj.get("error"):
+                    obj["error"] = redact_secrets(str(obj["error"]))[:1000]
+                return obj
+        except Exception:
+            continue
+    msg = redact_secrets(((r.stderr or "") + "\n" + out).strip())[-1000:]
+    return {"error": msg or "doubao driver failed"}
+
+def list_doubao_sessions(limit=30):
+    res = _doubao_driver_call(["list"], timeout=15)
+    if res.get("error"):
+        return []
+    return (res.get("sessions") or [])[:limit]
+
+def read_doubao_session(session_id):
+    res = _doubao_driver_call(["read", "--session", session_id], timeout=30)
+    if res.get("error"):
+        e = str(res["error"])
+        if "not found" in e.lower() or "session" in e.lower():
+            return None
+        return {"agent": "doubao", "session_id": session_id, "messages": [], "error": e}
+    res.setdefault("agent", "doubao")
+    res.setdefault("session_id", session_id)
+    res.setdefault("messages", [])
+    return res
+
+def doubao_usage():
+    res = _doubao_driver_call(["usage"], timeout=15)
+    if res.get("error"):
+        return {"source": "Doubao desktop app UI (no public CLI/API)",
+                "quota": {"available": False,
+                          "reason": "豆包桌面端无公开额度接口；驱动读取失败：" + res["error"]},
+                "ui_hints": [], "note": "额度未知，不编造。"}
+    return res
+
+def doubao_memory_context():
+    """The Doubao desktop chat app has no local file/tool access, so inject the
+    latest handoff + USER.md excerpt into the prompt to make cross-agent
+    continuation work. Never inject files outside the shared memory library."""
+    mem = Path.home() / "Projects" / "agent-memory"
+    if not mem.is_dir():
+        return ""
+    parts = []
+    hdir = mem / "handoff"
+    latest = None
+    if hdir.is_dir():
+        try:
+            cands = [p for p in hdir.glob("*-latest.md")
+                     if not p.name.startswith("example") and p.is_file()]
+            cands.sort(key=lambda x: x.stat().st_mtime, reverse=True)
+            if cands:
+                latest = cands[0]
+        except Exception:
+            latest = None
+    header = ("【共享记忆自动注入（桥）】豆包桌面端聊天无法直接读取本地文件；"
+              "以下是从共享库 ~/Projects/agent-memory/ 读取的最新上下文，请据此接续，"
+              "不要编造未提供的信息。共享库规则：开工先读 handoff 最新一份、USER.md、"
+              "项目页、decisions 与 agents/doubao.md；完工写回 log/项目页/handoff（若无法写文件，"
+              "请在回复末尾附结构化摘要，由主控或用户代写）。")
+    parts.append(header)
+    if latest:
+        try:
+            txt = latest.read_text(errors="replace")[:3000].strip()
+            parts.append("【最新 handoff：%s】\n%s" % (latest.name, txt))
+        except Exception:
+            pass
+    try:
+        u = (mem / "USER.md").read_text(errors="replace")[:1400].strip()
+        if u:
+            parts.append("【USER.md 摘要】\n" + u)
+    except Exception:
+        pass
+    return "\n\n".join(parts)
+
+def claude_usage():
+    zero = {"input_tokens": 0, "output_tokens": 0,
+            "cache_creation_input_tokens": 0, "cache_read_input_tokens": 0}
+    total = dict(zero)
+    sessions = 0
+    cost = 0.0
+    latest = None
+    for f in session_files("claude")[:100]:
+        found = False
+        try:
+            lines = f.read_text(errors="replace").splitlines()
+        except Exception:
+            continue
+        for line in lines:
+            try:
+                ev = json.loads(line)
+            except Exception:
+                continue
+            if not isinstance(ev, dict):
+                continue
+            msg = ev.get("message") if isinstance(ev.get("message"), dict) else {}
+            u = msg.get("usage") if isinstance(msg.get("usage"), dict) else None
+            if ev.get("type") == "assistant" and u:
+                found = True
+                for k in zero:
+                    v = u.get(k)
+                    if isinstance(v, (int, float)):
+                        total[k] += int(v)
+                if latest is None:
+                    latest = {"session_id": ev.get("sessionId") or f.stem,
+                              "model": msg.get("model") or msg.get("id"),
+                              "file": f.name, "timestamp": ev.get("timestamp")}
+            if isinstance(ev.get("total_cost_usd"), (int, float)):
+                cost += float(ev["total_cost_usd"])
+        if found:
+            sessions += 1
+    return {
+        "source": "local Claude Code session files (~/.claude/projects/*.jsonl)",
+        "quota": {"available": False,
+                  "reason": "Claude Code subscription quota is only shown inside interactive `/usage`; non-interactive CLI has no quota endpoint. Local session token stats are reported here; if dispatch says Not logged in, run `claude` then `/login` once."},
+        "local_tokens": {"sessions": sessions, "total": total},
+        "latest_session": latest,
+    }
+
 def usage_summary():
     per_agent = {}
     with LOCK:
@@ -1190,7 +1416,9 @@ def usage_summary():
             "codex": codex_rate_limits(),
             "grok": grok_usage(),
             "gemini": gemini_usage(),
-            "antigravity": antigravity_usage()}
+            "antigravity": antigravity_usage(),
+            "doubao": doubao_usage(),
+            "claude": claude_usage()}
 
 
 def archive_orca_sessions():
@@ -1472,6 +1700,14 @@ class Handler(BaseHTTPRequestHandler):
         if self.path == "/status":
             agents = {}
             for name in AGENT_ORDER:
+                if name == "doubao":
+                    app = doubao_app_path()
+                    drv = doubao_driver_path()
+                    agents[name] = {"path": app, "version": doubao_app_version(app),
+                                    "available": bool(app and drv and doubao_python()),
+                                    "driver": drv,
+                                    "visibility": AGENT_VISIBILITY.get(name, "")}
+                    continue
                 exe = agent_exe(name)
                 ver = None
                 if exe:
@@ -1588,7 +1824,7 @@ class Handler(BaseHTTPRequestHandler):
                  "cwd": cwd, "sandbox": sandbox, "model": data.get("model"),
                  "timeout_s": min(int(data.get("timeout_s") or 1800), 7200),
                  "created_at": now(), "events": []}
-            if agent in ("grok", "gemini"):
+            if agent in ("grok", "gemini", "claude", "doubao"):
                 t["new_session_id"] = str(uuid.uuid4())
             with LOCK:
                 TASKS[t["id"]] = t; QUEUE.append(t)
