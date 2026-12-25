@@ -1612,6 +1612,7 @@ for line in sys.stdin:
 _CAPTURE_LOCK = threading.Lock()
 _CAPTURE_PROC = None
 _FRAME_CACHE = {"t": 0.0, "w": 0, "q": 0, "data": b""}
+_AGENTS_CACHE = {"t": 0.0, "agents": None}
 
 def _capture_frame(width=960, quality=45):
     global _CAPTURE_PROC
@@ -1782,6 +1783,22 @@ class Handler(BaseHTTPRequestHandler):
         if not self.authed():
             return self.send_json(401, {"error": "unauthorized"})
         if self.path == "/status":
+            # Agent version probes spawn 8 subprocesses (~3s); cache 10 min.
+            if _AGENTS_CACHE["agents"] is not None and time.time() - _AGENTS_CACHE["t"] < 600:
+                agents = _AGENTS_CACHE["agents"]
+                with LOCK:
+                    recent = sorted(TASKS.values(),
+                                    key=lambda t: t.get("created_at") or 0)[-30:]
+                    tasks = []
+                    for t in recent:
+                        pt = public_task(t, 0)
+                        for k in ("prompt", "final"):
+                            v = pt.get(k)
+                            if isinstance(v, str) and len(v) > 2000:
+                                pt[k] = v[:2000] + "…[truncated in /status]"
+                        tasks.append(pt)
+                return self.send_json(200, {"ok": True, "agents": agents,
+                                            "roots": [str(r) for r in ROOTS], "tasks": tasks})
             agents = {}
             for name in AGENT_ORDER:
                 if name == "doubao":
@@ -1814,6 +1831,7 @@ class Handler(BaseHTTPRequestHandler):
                         if isinstance(v, str) and len(v) > 2000:
                             pt[k] = v[:2000] + "…[truncated in /status]"
                     tasks.append(pt)
+            _AGENTS_CACHE.update(t=time.time(), agents=agents)
             return self.send_json(200, {"ok": True, "agents": agents,
                                         "roots": [str(r) for r in ROOTS], "tasks": tasks})
         parsed = urlparse(self.path)
