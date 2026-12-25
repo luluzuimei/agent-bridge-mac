@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Muse -> Mac coding-agent bridge (Codex / CodeBuddy / dsh / Grok / Gemini / Antigravity / Doubao / Claude / Devin / Bailian). Stdlib only.
+"""Muse -> Mac coding-agent bridge (Codex / CodeBuddy / dsh / Grok / Gemini / Antigravity / Doubao Work / Claude / Devin / Bailian). Stdlib only.
 
 Binds 127.0.0.1 only; expose via a tunnel you control.
 Auth: Bearer token from ~/.agent-bridge/token (created once, chmod 600).
@@ -17,9 +17,10 @@ TASKS_DIR = HOME / "tasks"
 TOKEN_FILE = HOME / "token"
 MAX_PROMPT = 200_000
 SANDBOXES = {"read-only", "workspace-write", "full"}
-AGENT_ORDER = ("codex", "codebuddy", "dsh", "grok", "gemini", "antigravity", "doubao", "claude", "devin", "bailian")
+AGENT_ORDER = ("codex", "codebuddy", "dsh", "grok", "gemini", "antigravity", "doubao-work", "claude", "devin", "bailian")
 AGENTS = set(AGENT_ORDER)
-AGENT_ALIASES = {"agy": "antigravity", "bl": "bailian"}
+AGENT_ALIASES = {"agy": "antigravity", "bl": "bailian",
+                 "doubao_work": "doubao-work", "doubaowork": "doubao-work"}
 AGENT_BINS = {
     "codex": ("codex",),
     "codebuddy": ("codebuddy", "cbc"),
@@ -44,10 +45,25 @@ AGENT_FALLBACK_PATHS = {
 # the task `model` field or the DEVIN_MODEL environment variable overrides it.
 DEVIN_DEFAULT_MODEL = "claude-opus-5-6-medium"
 DEVIN_DB = Path.home() / ".local" / "share" / "devin" / "cli" / "sessions.db"
-DOUBAO_APP_PATHS = [
-    Path("/Applications/Doubao 2.app"),
-    Path("/Applications/Doubao.app"),
-]
+# Volcengine Ark API fallback for the doubao-work agent. The real DoubaoWork
+# desktop client (com.work.pc.doubao) is installed but requires QR/phone login,
+# so the bridge dispatches through Ark's doubao-seed chat API instead.
+DOUBAO_WORK_CLIENT_PATHS = [Path("/Applications/DoubaoWork.app")]
+DOUBAO_WORK_ARK_URL = "https://ark.cn-beijing.volces.com/api/v3/chat/completions"
+DOUBAO_WORK_ARK_MODEL = "doubao-seed-2-1-lite-260915"
+DOUBAO_WORK_SESSION_NOTE = (
+    "doubao-work 走火山方舟 API 兜底（API 版，不是豆包工作桌面客户端）。"
+    "桌面客户端 /Applications/DoubaoWork.app 已安装但停在登录弹窗（需飞书/手机号/扫码登录）。"
+    "API 没有服务端会话，续聊由桥把上文重新放进同一次请求，conversation=simulated。"
+)
+DOUBAO_WORK_SYSTEM_PROMPT = (
+    "你是 agent 桥里的 doubao-work agent，通过火山方舟 API 调用豆包 Seed 模型"
+    "（这是 API 版，不是豆包工作桌面客户端）。"
+    "你可以回答问题、分析、写作、给代码建议，但没有本地文件、桌面或工具调用能力；"
+    "不要声称已读写本地文件或执行命令，需要改文件/跑命令时请在回答里说明由主会话或用户执行。"
+    "任务完成后桥会自动把结果写回共享记忆库。回答用中文，先给结论，简洁清楚；"
+    "禁止输出任何 API key、token 或密码。"
+)
 # Where each agent's conversation actually lives / is visible. Kept factual so the
 # caller knows whether a bridge task will show up in an app, a CLI, or only on disk.
 AGENT_VISIBILITY = {
@@ -57,7 +73,7 @@ AGENT_VISIBILITY = {
     "grok": "Grok CLI session store (~/.grok/sessions/<encoded-cwd>/<session-id>); visible to `grok sessions list` and `/resume`; no separate desktop app thread sync",
     "gemini": "Gemini CLI session store (~/.gemini/tmp/<project>/chats/session-*.jsonl); visible via `gemini --list-sessions` / `-r`; not a desktop app conversation",
     "antigravity": "agy CLI conversation store (~/.gemini/antigravity-cli + ~/.gemini/antigravity); print-mode sessions may not appear in `agy conversations list` or the Antigravity desktop app unless include-headless is enabled",
-    "doubao": "Doubao desktop app (豆包 / Doubao 2.app) via macOS Accessibility UI automation; conversations appear in the app sidebar; consumer app has no official CLI/API",
+    "doubao-work": "Volcengine Ark chat completions API, doubao-seed-2-1-lite-260915 (API fallback, NOT the DoubaoWork desktop client; the client /Applications/DoubaoWork.app is installed but needs QR/phone login); conversations are bridge-saved (simulated)",
     "claude": "Claude Code CLI session store (~/.claude/projects/<encoded-cwd>/<session-id>.jsonl); visible via `claude --resume`; Claude Desktop app chats are separate",
     "devin": "Devin CLI session store (~/.local/share/devin/cli/sessions.db); visible via `devin list` in the task cwd and `devin --resume <session_id>`; Devin Desktop chats may be separate",
     "bailian": "Tool agent. bl 2.27.1 has no local persistent chat session. Natural language is one `bl text chat` call; reply replays prior turns (conversation=simulated). `flow-agent call --session-id` and `managed-agent session send` are real server sessions but need an existing app or agents.yaml; the bridge does not create either.",
@@ -105,13 +121,13 @@ def agent_exe(name):
             pass
     return None
 
-def doubao_app_path():
-    for p in DOUBAO_APP_PATHS:
+def doubao_work_client_path():
+    for p in DOUBAO_WORK_CLIENT_PATHS:
         if p.exists():
             return str(p)
     return None
 
-def doubao_app_version(app_path):
+def app_bundle_version(app_path):
     if not app_path:
         return None
     try:
@@ -121,20 +137,29 @@ def doubao_app_version(app_path):
     except Exception:
         return None
 
-def doubao_driver_path():
-    here = Path(__file__).resolve().parent / "doubao_driver.py"
+def doubao_work_ark_path():
+    here = Path(__file__).resolve().parent / "doubao_work_ark.py"
     if here.is_file():
         return str(here)
-    alt = HOME / "app" / "doubao_driver.py"
+    alt = HOME / "app" / "doubao_work_ark.py"
     if alt.is_file():
         return str(alt)
     return None
 
-def doubao_python():
-    for p in (HOME / "venv" / "bin" / "python", Path("/usr/bin/python3")):
-        if p.exists():
-            return str(p)
-    return None
+def doubao_work_ark_key():
+    """Read the Ark API key without logging or exposing it. Empty string if absent."""
+    v = os.environ.get("ARK_API_KEY", "").strip()
+    if v:
+        return v
+    f = Path.home() / ".muse" / "ark.env"
+    try:
+        for line in f.read_text(errors="replace").splitlines():
+            line = line.strip()
+            if line.startswith("ARK_API_KEY="):
+                return line.split("=", 1)[1].strip().strip('"').strip("'")
+    except Exception:
+        pass
+    return ""
 
 def redact_secrets(s):
     s = str(s or "")
@@ -227,7 +252,7 @@ def devin_permission_mode(sandbox):
 def _cleanup_devin_prompt(t):
     if not isinstance(t, dict):
         return
-    for key in ("_devin_prompt_file", "_bailian_prompt_file"):
+    for key in ("_devin_prompt_file", "_bailian_prompt_file", "_doubao_work_prompt_file"):
         p = t.pop(key, None)
         if not p:
             continue
@@ -504,13 +529,13 @@ def bailian_final_text(obj):
             return v.strip()
     return deep_final_text(obj)
 
-def bailian_turns(session_id, skip_id=None):
+def bailian_turns(session_id, skip_id=None, agent="bailian"):
     if not session_id:
         return []
     with LOCK:
         items = []
         for t in TASKS.values():
-            if canonical_agent(t.get("agent")) != "bailian":
+            if canonical_agent(t.get("agent")) != canonical_agent(agent):
                 continue
             if skip_id and t.get("id") == skip_id:
                 continue
@@ -633,7 +658,7 @@ def memory_writeback(t):
 
 def _memory_writeback_body(t):
     agent = canonical_agent(t.get("agent") or "")
-    if agent not in ("devin", "bailian"):
+    if agent not in ("devin", "bailian", "doubao-work"):
         return
     if t.get("status") in (None, "queued", "running"):
         return
@@ -938,22 +963,39 @@ def build_cmd(t):
         if "--quiet" not in cmd:
             cmd += ["--quiet"]
         return cmd, None
-    if agent == "doubao":
-        drv = doubao_driver_path()
-        py = doubao_python()
-        if not drv:
-            return None, "doubao_driver.py not found next to agent_bridge.py (deploy helper file too)"
-        if not py:
-            return None, "python interpreter for Doubao GUI driver not found"
-        if not doubao_app_path():
-            return None, "Doubao desktop app not installed (expected /Applications/Doubao 2.app or Doubao.app)"
-        sid = t.get("resume_thread") or t.get("new_session_id") or str(uuid.uuid4())
-        cmd = [py, drv, "task", "--cwd", t["cwd"],
-               "--timeout", str(int(t.get("timeout_s", 1800)))]
+    if agent == "doubao-work":
+        script = doubao_work_ark_path()
+        if not script:
+            return None, "doubao_work_ark.py not found next to agent_bridge.py (deploy helper file too)"
+        if not doubao_work_ark_key():
+            return None, "ARK_API_KEY not configured (set env or ~/.muse/ark.env)"
+        model = (t.get("model") or os.environ.get("DOUBAO_WORK_ARK_MODEL") or DOUBAO_WORK_ARK_MODEL).strip()
+        t["model"] = model
+        t["conversation"] = "simulated"
+        t["api_version"] = True
+        t["not_client"] = "Volcengine Ark API fallback, not the DoubaoWork desktop client"
+        messages = [{"role": "system", "content": DOUBAO_WORK_SYSTEM_PROMPT}]
         if t.get("resume_thread"):
-            cmd += ["--resume", sid]
-        else:
-            cmd += ["--session-id", sid]
+            for old in bailian_turns(t["resume_thread"], skip_id=t.get("id"), agent="doubao-work"):
+                messages.append({"role": "user", "content": (old.get("prompt") or "")[:4000]})
+                messages.append({"role": "assistant",
+                                 "content": redact_secrets(old.get("final") or old.get("error") or "")[:4000]})
+        user = t["prompt"]
+        brief = memory_brief("doubao-work")
+        if brief:
+            user = brief + "\n\n【用户任务】\n" + user
+            t["memory_injected"] = True
+        messages.append({"role": "user", "content": user})
+        msg_path = HOME / "prompts" / (t["id"] + "-messages.json")
+        try:
+            msg_path.parent.mkdir(parents=True, exist_ok=True)
+            msg_path.write_text(json.dumps(messages, ensure_ascii=False), encoding="utf-8")
+        except Exception as e:
+            return None, "failed to write doubao-work messages file: " + redact_secrets(str(e))[:300]
+        t["_doubao_work_prompt_file"] = str(msg_path)
+        timeout = max(30, min(int(t.get("timeout_s", 1800)) - 10, 600))
+        cmd = [sys.executable, script, "chat", "--messages-file", str(msg_path),
+               "--model", model, "--timeout", str(timeout)]
         return cmd, None
     return None, "unknown agent"
 
@@ -1105,7 +1147,7 @@ def run_task(t):
         _cleanup_devin_prompt(t)
         memory_writeback(t)
         save_task(t); return
-    if agent in ("devin", "bailian"):
+    if agent in ("devin", "bailian", "doubao-work"):
         logged = ["<prompt-file>" if str(c).startswith(str(HOME / "prompts")) else c for c in cmd]
         command = " ".join(logged)
     else:
@@ -1129,16 +1171,12 @@ def run_task(t):
             stderr_lines.append(redact_secrets(ln.rstrip())[:500])
     threading.Thread(target=drain_err, daemon=True).start()
     try:
-        if agent in ("gemini", "antigravity", "devin", "bailian"):
+        if agent in ("gemini", "antigravity", "devin", "bailian", "doubao-work"):
             # These CLIs take the prompt as an argument or a prompt file; closing
             # stdin avoids gemini prepending piped stdin and stops devin/bl waiting on it.
             proc.stdin.close()
         else:
             payload = t["prompt"]
-            if agent == "doubao":
-                ctx = doubao_memory_context()
-                if ctx:
-                    payload = ctx + "\n\n【用户任务】\n" + payload
             proc.stdin.write(payload); proc.stdin.close()
     except Exception:
         pass
@@ -1226,6 +1264,15 @@ def run_task(t):
                 final = redact_secrets(got)[:8000]
             if isinstance(ev.get("usage"), dict):
                 t["usage"] = normalize_usage(ev["usage"])
+        if agent == "doubao-work":
+            if isinstance(ev.get("usage"), dict):
+                t["usage"] = normalize_usage(ev["usage"])
+            if isinstance(ev.get("cost_estimate_cny"), (int, float)):
+                t["cost_estimate_cny"] = ev["cost_estimate_cny"]
+            if isinstance(ev.get("ark_model"), str) and ev["ark_model"]:
+                t["ark_model"] = ev["ark_model"]
+            if isinstance(ev.get("result"), str) and ev["result"].strip():
+                final = redact_secrets(ev["result"])[:8000]
         if agent == "antigravity":
             for k in ("response", "text", "output", "answer"):
                 if isinstance(ev.get(k), str) and ev[k].strip():
@@ -1339,7 +1386,7 @@ def run_task(t):
         if usage and not t.get("usage"):
             t["usage"] = usage
         _cleanup_devin_prompt(t)
-    if agent == "bailian":
+    if agent in ("bailian", "doubao-work"):
         if t.get("conversation") == "simulated" or not t.get("thread_id"):
             t["thread_id"] = t.get("resume_thread") or t.get("new_session_id") or t.get("thread_id")
         if t.get("final"):
@@ -1730,10 +1777,11 @@ def read_devin_session(session_id):
         out["note"] = "session exists but chat_message shape was not recognized; messages unavailable, not guessed"
     return out
 
-def list_bailian_sessions(limit=30):
+def list_bailian_sessions(limit=30, agent="bailian"):
+    agent = canonical_agent(agent)
     grouped = {}
     with LOCK:
-        tasks = [dict(t) for t in TASKS.values() if canonical_agent(t.get("agent")) == "bailian"]
+        tasks = [dict(t) for t in TASKS.values() if canonical_agent(t.get("agent")) == agent]
     for t in tasks:
         sid = t.get("thread_id") or t.get("resume_thread") or t.get("new_session_id")
         if not sid:
@@ -1743,7 +1791,7 @@ def list_bailian_sessions(limit=30):
             grouped[sid] = t
     items = []
     for sid, t in grouped.items():
-        items.append({"agent": "bailian", "session_id": sid,
+        items.append({"agent": agent, "session_id": sid,
                       "file": "bridge-tasks", "mtime": t.get("finished_at") or t.get("created_at"),
                       "cwd": t.get("cwd"), "model": t.get("model"),
                       "conversation": t.get("conversation") or "simulated",
@@ -1751,13 +1799,14 @@ def list_bailian_sessions(limit=30):
     items.sort(key=lambda it: str(it.get("mtime") or ""), reverse=True)
     return items[:limit]
 
-def read_bailian_session(session_id):
-    turns = bailian_turns(session_id)
+def read_bailian_session(session_id, agent="bailian", note=None):
+    agent = canonical_agent(agent)
+    turns = bailian_turns(session_id, agent=agent)
     if not turns:
         with LOCK:
             known = any(
                 (t.get("thread_id") or t.get("resume_thread") or t.get("new_session_id")) == session_id
-                and canonical_agent(t.get("agent")) == "bailian"
+                and canonical_agent(t.get("agent")) == agent
                 for t in TASKS.values())
         if not known:
             return None
@@ -1767,20 +1816,21 @@ def read_bailian_session(session_id):
             msgs.append({"role": "user", "text": redact_secrets(t["prompt"])[:8000]})
         if t.get("final"):
             msgs.append({"role": "assistant", "text": redact_secrets(t["final"])[:8000]})
-    return {"agent": "bailian", "session_id": session_id, "messages": msgs[-200:],
-            "conversation": "simulated", "note": BAILIAN_SESSION_NOTE}
+    return {"agent": agent, "session_id": session_id, "messages": msgs[-200:],
+            "conversation": "simulated",
+            "note": note if note is not None else (BAILIAN_SESSION_NOTE if agent == "bailian" else DOUBAO_WORK_SESSION_NOTE)}
 
 def list_sessions(agent, limit=30):
     if agent == "grok":
         return list_grok_sessions(limit)
     if agent == "antigravity":
         return list_antigravity_sessions(limit)
-    if agent == "doubao":
-        return list_doubao_sessions(limit)
     if agent == "devin":
         return list_devin_sessions(limit)
     if agent == "bailian":
         return list_bailian_sessions(limit)
+    if agent == "doubao-work":
+        return list_bailian_sessions(limit, agent="doubao-work")
     items = []
     for f in session_files(agent)[:200]:
         sid, msgs = parse_session(agent, f, max_messages=20)
@@ -1800,12 +1850,12 @@ def read_session(agent, session_id):
         return read_grok_session(session_id)
     if agent == "antigravity":
         return read_antigravity_session(session_id)
-    if agent == "doubao":
-        return read_doubao_session(session_id)
     if agent == "devin":
         return read_devin_session(session_id)
     if agent == "bailian":
         return read_bailian_session(session_id)
+    if agent == "doubao-work":
+        return read_bailian_session(session_id, agent="doubao-work", note=DOUBAO_WORK_SESSION_NOTE)
     for f in session_files(agent)[:500]:
         if session_id in f.name:
             sid, msgs = parse_session(agent, f)
@@ -2250,101 +2300,29 @@ def antigravity_usage():
             "source": source,
             "note": "agy reads quota from its signed-in Google account; errors here are returned verbatim (sanitized) rather than guessed."}
 
-def _doubao_driver_call(args, timeout=20, input_text=None, max_out=2_000_000):
-    drv = doubao_driver_path()
-    py = doubao_python()
-    if not drv or not py:
-        return {"error": "Doubao GUI driver not available"}
-    try:
-        r = subprocess.run([py, drv] + args, input=input_text, capture_output=True,
-                           text=True, timeout=timeout)
-    except subprocess.TimeoutExpired:
-        return {"error": "doubao driver timeout"}
-    except Exception as e:
-        return {"error": redact_secrets(str(e))[:500]}
-    out = (r.stdout or "").strip()
-    if len(out) > max_out:
-        out = out[-max_out:]
-    for line in reversed(out.splitlines()):
-        line = line.strip()
-        if not line.startswith("{"):
-            continue
-        try:
-            obj = json.loads(line)
-            if isinstance(obj, dict):
-                if obj.get("error"):
-                    obj["error"] = redact_secrets(str(obj["error"]))[:1000]
-                return obj
-        except Exception:
-            continue
-    msg = redact_secrets(((r.stderr or "") + "\n" + out).strip())[-1000:]
-    return {"error": msg or "doubao driver failed"}
-
-def list_doubao_sessions(limit=30):
-    res = _doubao_driver_call(["list"], timeout=15)
-    if res.get("error"):
-        return []
-    return (res.get("sessions") or [])[:limit]
-
-def read_doubao_session(session_id):
-    res = _doubao_driver_call(["read", "--session", session_id], timeout=30)
-    if res.get("error"):
-        e = str(res["error"])
-        if "not found" in e.lower() or "session" in e.lower():
-            return None
-        return {"agent": "doubao", "session_id": session_id, "messages": [], "error": e}
-    res.setdefault("agent", "doubao")
-    res.setdefault("session_id", session_id)
-    res.setdefault("messages", [])
-    return res
-
-def doubao_usage():
-    res = _doubao_driver_call(["usage"], timeout=15)
-    if res.get("error"):
-        return {"source": "Doubao desktop app UI (no public CLI/API)",
-                "quota": {"available": False,
-                          "reason": "豆包桌面端无公开额度接口；驱动读取失败：" + res["error"]},
-                "ui_hints": [], "note": "额度未知，不编造。"}
-    return res
-
-def doubao_memory_context():
-    """The Doubao desktop chat app has no local file/tool access, so inject the
-    latest handoff + USER.md excerpt into the prompt to make cross-agent
-    continuation work. Never inject files outside the shared memory library."""
-    mem = Path.home() / "Projects" / "agent-memory"
-    if not mem.is_dir():
-        return ""
-    parts = []
-    hdir = mem / "handoff"
-    latest = None
-    if hdir.is_dir():
-        try:
-            cands = [p for p in hdir.glob("*-latest.md")
-                     if not p.name.startswith("example") and p.is_file()]
-            cands.sort(key=lambda x: x.stat().st_mtime, reverse=True)
-            if cands:
-                latest = cands[0]
-        except Exception:
-            latest = None
-    header = ("【共享记忆自动注入（桥）】豆包桌面端聊天无法直接读取本地文件；"
-              "以下是从共享库 ~/Projects/agent-memory/ 读取的最新上下文，请据此接续，"
-              "不要编造未提供的信息。共享库规则：开工先读 handoff 最新一份、USER.md、"
-              "项目页、decisions 与 agents/doubao.md；完工写回 log/项目页/handoff（若无法写文件，"
-              "请在回复末尾附结构化摘要，由主控或用户代写）。")
-    parts.append(header)
-    if latest:
-        try:
-            txt = latest.read_text(errors="replace")[:3000].strip()
-            parts.append("【最新 handoff：%s】\n%s" % (latest.name, txt))
-        except Exception:
-            pass
-    try:
-        u = (mem / "USER.md").read_text(errors="replace")[:1400].strip()
-        if u:
-            parts.append("【USER.md 摘要】\n" + u)
-    except Exception:
-        pass
-    return "\n\n".join(parts)
+def doubao_work_usage():
+    client = doubao_work_client_path()
+    key_ok = bool(doubao_work_ark_key())
+    return {
+        "source": "Volcengine Ark chat completions API (API fallback; NOT the DoubaoWork desktop client)",
+        "api_version": True,
+        "model_default": DOUBAO_WORK_ARK_MODEL,
+        "api_key_configured": key_ok,
+        "endpoint": DOUBAO_WORK_ARK_URL,
+        "conversation": "simulated",
+        "client_installed": bool(client),
+        "client_path": client,
+        "client_version": app_bundle_version(client),
+        "client_login": "登录弹窗（飞书一键登录/手机号/扫码）— 当前未登录，客户端 GUI 派活不可用",
+        "pricing_cny_per_million_tokens": {
+            "input": 0.8, "output": 2.7, "cached_input": 0.16,
+            "note": "doubao-seed-2-1-lite 公开列表价，仅量级估算；实际以火山方舟账单为准",
+        },
+        "quota": {
+            "available": False,
+            "reason": "火山方舟 API 无免鉴权余额查询接口；桥按任务 usage 统计 token 并估算费用，不猜测余额。",
+        },
+    }
 
 def claude_usage():
     zero = {"input_tokens": 0, "output_tokens": 0,
@@ -2439,7 +2417,7 @@ def usage_summary():
             "grok": grok_usage(),
             "gemini": gemini_usage(),
             "antigravity": antigravity_usage(),
-            "doubao": doubao_usage(),
+            "doubao-work": doubao_work_usage(),
             "claude": claude_usage(),
             "devin": devin_usage(),
             "bailian": bailian_usage()}
@@ -2823,13 +2801,27 @@ class Handler(BaseHTTPRequestHandler):
                                             "roots": [str(r) for r in ROOTS], "tasks": tasks})
             agents = {}
             for name in AGENT_ORDER:
-                if name == "doubao":
-                    app = doubao_app_path()
-                    drv = doubao_driver_path()
-                    agents[name] = {"path": app, "version": doubao_app_version(app),
-                                    "available": bool(app and drv and doubao_python()),
-                                    "driver": drv,
-                                    "visibility": AGENT_VISIBILITY.get(name, "")}
+                if name == "doubao-work":
+                    script = doubao_work_ark_path()
+                    client = doubao_work_client_path()
+                    key_ok = bool(doubao_work_ark_key())
+                    agents[name] = {
+                        "path": script,
+                        "version": None,
+                        "available": bool(script and key_ok),
+                        "mode": "api-fallback",
+                        "api_version": True,
+                        "not_client": "Volcengine Ark API fallback, NOT the DoubaoWork desktop client",
+                        "model": (os.environ.get("DOUBAO_WORK_ARK_MODEL") or DOUBAO_WORK_ARK_MODEL),
+                        "endpoint": DOUBAO_WORK_ARK_URL,
+                        "api_key_configured": key_ok,
+                        "conversation": "simulated",
+                        "client_installed": bool(client),
+                        "client_path": client,
+                        "client_version": app_bundle_version(client),
+                        "client_login": "登录弹窗（飞书一键登录/手机号/扫码）— 当前未登录，客户端 GUI 派活不可用",
+                        "visibility": AGENT_VISIBILITY.get(name, ""),
+                    }
                     continue
                 if name == "devin":
                     exe = agent_exe(name)
@@ -2996,7 +2988,7 @@ class Handler(BaseHTTPRequestHandler):
                  "cwd": cwd, "sandbox": sandbox, "model": data.get("model"),
                  "timeout_s": min(int(data.get("timeout_s") or 1800), 7200),
                  "created_at": now(), "events": []}
-            if agent in ("grok", "gemini", "claude", "doubao", "bailian"):
+            if agent in ("grok", "gemini", "claude", "doubao-work", "bailian"):
                 t["new_session_id"] = str(uuid.uuid4())
             enqueue_task(t)
             return self.send_json(202, public_task(t, 0))
