@@ -1572,6 +1572,85 @@ print(json.dumps({"ok": True, "action": act}))
             return {"ok": False, **r}
     return {"ok": False, "error": "unknown action"}
 
+
+# --- Fast screen capture (2026-12-25 remote-control optimisation) ---
+# screencapture+sips took ~0.45s/frame; a persistent Quartz helper in the
+# bridge venv captures+scales+JPEG-encodes in ~0.04s. Falls back to the old
+# path if the helper is unavailable.
+_CAPTURE_SRC = r"""
+import sys, Quartz
+from Foundation import NSMutableData
+def cap(tw, q):
+    img = Quartz.CGDisplayCreateImage(Quartz.CGMainDisplayID())
+    if img is None:
+        return b""
+    w = Quartz.CGImageGetWidth(img); h = Quartz.CGImageGetHeight(img)
+    tw = max(320, min(tw, w)); th = max(1, int(h * tw / w))
+    cs = Quartz.CGColorSpaceCreateDeviceRGB()
+    ctx = Quartz.CGBitmapContextCreate(None, tw, th, 8, tw * 4, cs,
+        Quartz.kCGImageAlphaPremultipliedFirst | Quartz.kCGBitmapByteOrder32Little)
+    Quartz.CGContextSetInterpolationQuality(ctx, Quartz.kCGInterpolationLow)
+    Quartz.CGContextDrawImage(ctx, Quartz.CGRectMake(0, 0, tw, th), img)
+    small = Quartz.CGBitmapContextCreateImage(ctx)
+    data = NSMutableData.data()
+    dest = Quartz.CGImageDestinationCreateWithData(data, "public.jpeg", 1, None)
+    Quartz.CGImageDestinationAddImage(dest, small,
+        {Quartz.kCGImageDestinationLossyCompressionQuality: q})
+    Quartz.CGImageDestinationFinalize(dest)
+    return bytes(data)
+out = sys.stdout.buffer
+for line in sys.stdin:
+    try:
+        tw, q = line.split()
+        data = cap(int(tw), float(q) / 100.0)
+    except Exception:
+        data = b""
+    out.write(len(data).to_bytes(4, "big")); out.write(data); out.flush()
+"""
+_CAPTURE_LOCK = threading.Lock()
+_CAPTURE_PROC = None
+_FRAME_CACHE = {"t": 0.0, "w": 0, "q": 0, "data": b""}
+
+def _capture_frame(width=960, quality=45):
+    global _CAPTURE_PROC
+    width = max(480, min(1600, int(width)))
+    quality = max(25, min(85, int(quality)))
+    with _CAPTURE_LOCK:
+        now = time.time()
+        c = _FRAME_CACHE
+        if c["data"] and c["w"] == width and c["q"] == quality and now - c["t"] < 0.1:
+            return c["data"]
+        data = b""
+        try:
+            if _CAPTURE_PROC is None or _CAPTURE_PROC.poll() is not None:
+                venv_py = HOME / "venv" / "bin" / "python"
+                _CAPTURE_PROC = subprocess.Popen(
+                    [str(venv_py), "-c", _CAPTURE_SRC],
+                    stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+            _CAPTURE_PROC.stdin.write(f"{width} {quality}\n".encode())
+            _CAPTURE_PROC.stdin.flush()
+            hdr = _CAPTURE_PROC.stdout.read(4)
+            n = int.from_bytes(hdr, "big") if len(hdr) == 4 else 0
+            if 0 < n < 5_000_000:
+                data = _CAPTURE_PROC.stdout.read(n)
+                if len(data) != n:
+                    data = b""
+        except Exception:
+            try:
+                _CAPTURE_PROC.kill()
+            except Exception:
+                pass
+            _CAPTURE_PROC = None
+            data = b""
+        if not data:
+            f = HOME / "screen.jpg"
+            _run(["screencapture", "-x", "-t", "jpg", str(f)])
+            _run(["sips", "-Z", str(width), "-s", "formatOptions", str(quality), str(f)], timeout=10)
+            data = f.read_bytes() if f.exists() else b""
+        if data:
+            _FRAME_CACHE.update(t=time.time(), w=width, q=quality, data=data)
+        return data
+
 SCREEN_HTML = """<!doctype html><html><head><meta charset=utf-8>
 <meta name=viewport content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
 <title>Mac 实时屏幕</title><style>
@@ -1590,10 +1669,10 @@ input{flex:1;min-width:120px}#dot{position:absolute;width:18px;height:18px;borde
 const T="__TOKEN__",img=document.getElementById("scr"),dot=document.getElementById("dot");
 let mode="click",polling=false;
 async function poll(){if(polling)return;polling=true;
- while(true){try{const r=await fetch("frame?t="+T+"&_="+Date.now());
+ while(true){try{const r=await fetch("frame?t="+T+"&w=960&q=45&_="+Date.now());
   if(r.ok){const b=await r.blob();const u=URL.createObjectURL(b);
    img.onload=()=>URL.revokeObjectURL(u);img.src=u;}}catch(e){}
-  await new Promise(s=>setTimeout(s,400));}}
+  await new Promise(s=>setTimeout(s,100));}}
 poll();
 async function act(a,d){await fetch("../admin/mac",{method:"POST",headers:{"Authorization":"Bearer "+T,"Content-Type":"application/json"},body:JSON.stringify({action:a,...d})});}
 function pos(e){const r=img.getBoundingClientRect();const t=e.touches?e.touches[0]:e;
@@ -1658,13 +1737,18 @@ class Handler(BaseHTTPRequestHandler):
             from urllib.parse import parse_qs as _pq
             if _pq(parsed0.query).get("t", [""])[0] != TOKEN:
                 return self.send_json(401, {"error": "unauthorized"})
-            f = HOME / "screen.jpg"
-            # Downscale+compress: full Retina JPEG ~500KB/frame is slow on 4G.
-            _run(["screencapture", "-x", "-t", "jpg", str(f)])
-            _run(["sips", "-Z", "1280", "-s", "formatOptions", "55", str(f)], timeout=10)
-            if not f.exists():
+            qs = _pq(parsed0.query)
+            try:
+                width = int(qs.get("w", ["960"])[0])
+            except Exception:
+                width = 960
+            try:
+                quality = int(qs.get("q", ["45"])[0])
+            except Exception:
+                quality = 45
+            data = _capture_frame(width, quality)
+            if not data:
                 return self.send_json(500, {"error": "capture failed"})
-            data = f.read_bytes()
             self.send_response(200)
             self.send_header("Content-Type", "image/jpeg")
             self.send_header("Content-Length", str(len(data)))
@@ -1680,18 +1764,16 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header("Content-Type", "multipart/x-mixed-replace; boundary=frame")
             self.send_header("Cache-Control", "no-cache")
             self.end_headers()
-            f = HOME / "screen.jpg"
             try:
                 while True:
-                    _run(["screencapture", "-x", "-t", "jpg", str(f)])
-                    if f.exists():
-                        data = f.read_bytes()
+                    data = _capture_frame(960, 45)
+                    if data:
                         self.wfile.write(b"--frame\r\nContent-Type: image/jpeg\r\n"
                                          b"Content-Length: " + str(len(data)).encode() + b"\r\n\r\n")
                         self.wfile.write(data)
                         self.wfile.write(b"\r\n")
                         self.wfile.flush()
-                    time.sleep(0.35)
+                    time.sleep(0.12)
             except (BrokenPipeError, ConnectionResetError):
                 pass
             return
