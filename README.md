@@ -1,11 +1,11 @@
 # Agent Bridge Mac — 手机远程控制 Mac + 十 Agent 派发桥
 
-用手机（或任何能发 HTTP 请求的 AI 助手）远程控制你的 Mac，并把任务派发给本机运行的十个 Agent：**Codex、WorkBuddy（CodeBuddy）、DeepSeek Harness（dsh）、Grok、Gemini CLI、Antigravity（agy）、豆包工作 API 版（doubao-work）、Claude Code CLI（claude）、Devin CLI（devin）、阿里云百炼 CLI（bailian / bl）**。派发的对话会进入各 Agent 自己的会话历史；`doubao-work` 与百炼没有服务端会话时，续聊由桥注入上文并标明 `conversation=simulated`。
+用手机（或任何能发 HTTP 请求的 AI 助手）远程控制你的 Mac，并把任务派发给本机运行的十个 Agent：**Codex、WorkBuddy（CodeBuddy）、DeepSeek Harness（dsh）、Grok、Gemini CLI、Antigravity（agy）、豆包工作桌面端（doubao-work）、Claude Code CLI（claude）、Devin CLI（devin）、阿里云百炼 CLI（bailian / bl）**。派发的对话会进入各 Agent 自己的会话历史；`doubao-work` 通过 GUI 自动化进入豆包工作 App 侧栏；百炼没有服务端会话时，续聊由桥注入上文并标明 `conversation=simulated`。
 
 ## 功能
 
 - **Agent 派发**：派任务、续聊同一会话、取消、查看历史对话、额度/用量（Codex 官方 rate_limits；其余 Agent 给出实际可查的本地统计或如实的“未知/无接口”说明）
-- **豆包工作（`doubao-work`，API 版兜底）**：真正的豆包工作桌面客户端 `/Applications/DoubaoWork.app`（`com.work.pc.doubao` 2.42.17）已安装但停在登录弹窗（飞书/手机号/扫码，当前未登录）；桥注册 `doubao-work` 走火山方舟 API（`doubao-seed-2-1-lite-260915`）派活+读回复+写共享记忆。**这是 API 版，不是客户端 GUI 版**，详见下方接入说明。
+- **豆包工作（`doubao-work`，桌面客户端 GUI 自动化）**：通过 macOS Accessibility + Quartz 操作已登录的 `/Applications/DoubaoWork.app`（`com.work.pc.doubao` 2.42.17）派活、读回复；会话出现在豆包工作侧栏，详见下方接入说明。
 - **Claude Code CLI**：通过 `claude -p --output-format stream-json` 派发与 `--resume` 续聊；需本机已登录 Claude Code
 - **Devin CLI**：通过 `devin -p --prompt-file` 派发（`-p` 即 `--print`）。默认 `--permission-mode dangerous`（桥的 `sandbox=full`）和模型 `claude-opus-5-6-medium`（请求里的 `model` 或环境变量 `DEVIN_MODEL` 可覆盖）。续聊用 `--resume <session_id>`。工作目录是任务的 `cwd`。代理由 `~/.local/bin/devin` wrapper 注入 `127.0.0.1:7897`。
 - **百炼 CLI（bailian）**：`bl` 2.27.1 没有本地持久对话。自然语言走 `bl text chat`（默认模型 `qwen-flash`，可用请求里的 `model` 或 `BAILIAN_CHAT_MODEL` 覆盖）；`reply` 把桥里保存的上文重新放进同一次请求，并标明 `conversation=simulated`。以 `bl` 子命令开头的派发会原样执行并返回输出。桥不创建托管 Agent，也不猜测 `flow-agent` 的 app id。
@@ -17,7 +17,7 @@
 ## 架构
 
 ```
-手机 / AI 助手 ──HTTPS──> 你的服务器 nginx /agent-bridge/ ──SSH反向隧道──> Mac 127.0.0.1:8810 桥服务 ──> 十个 Agent（含豆包工作 API 版 / Claude Code CLI / Devin CLI / 百炼 CLI）
+手机 / AI 助手 ──HTTPS──> 你的服务器 nginx /agent-bridge/ ──SSH反向隧道──> Mac 127.0.0.1:8810 桥服务 ──> 十个 Agent（含豆包工作桌面端 / Claude Code CLI / Devin CLI / 百炼 CLI）
 ```
 
 桥服务是零依赖 Python 标准库实现，Bearer Token 鉴权，任务记录落盘。每个任务单独一个线程和 CLI 进程：不同 Agent 并行，同一个 Agent 的多个新任务也并行，各自独立会话。只有续聊同一会话的 `reply` 按提交顺序执行，避免后一轮盖过前一轮。HTTP 接口不变。重启时，磁盘上仍是 `queued` 的任务会重新开始（同一会话的 reply 仍按创建时间排队）；`running` 表示上次进程已经不在，记为 `interrupted`。所以重启生产桥要等没有 `running` 的任务，排队中的任务不会丢。
@@ -44,12 +44,12 @@ curl -H "Authorization: Bearer $(cat ~/.agent-bridge/token)" http://127.0.0.1:88
 | 接口 | 说明 |
 |---|---|
 | `GET /health` | 健康检查（免鉴权） |
-| `GET /status` | 十个 Agent 的路径/版本/可见性、允许根目录、任务列表（`doubao-work` 标明 API 兜底与客户端登录状态；`devin`/`bailian` 另含登录状态） |
+| `GET /status` | 十个 Agent 的路径/版本/可见性、允许根目录、任务列表（`doubao-work` 给出客户端路径/版本/驱动/Python；`devin`/`bailian` 另含登录状态） |
 | `POST /tasks` | 派发任务 `{agent, cwd, prompt, sandbox, model}` |
 | `GET /tasks/<id>` | 查任务状态与回复 |
 | `POST /tasks/<id>/reply` | 续聊同一会话 |
 | `POST /tasks/<id>/cancel` | 取消任务 |
-| `GET /sessions?agent=codex` | 历史对话列表（`claude` 读 `~/.claude/projects`，`devin` 读 `~/.local/share/devin/cli/sessions.db`，`bailian` 与 `doubao-work` 读桥上保存的轮次） |
+| `GET /sessions?agent=codex` | 历史对话列表（`doubao-work` 读豆包工作侧栏，`claude` 读 `~/.claude/projects`，`devin` 读 `~/.local/share/devin/cli/sessions.db`，`bailian` 读桥上保存的轮次） |
 | `GET /usage` | 用量与各 Agent 可查额度（查不到的明确标注未知/无接口） |
 | `GET /find?q=关键词` | 在 Mac 上找文件 |
 | `GET /file?path=` | 拉文件（base64） |
@@ -73,14 +73,14 @@ curl -H "Authorization: Bearer $(cat ~/.agent-bridge/token)" http://127.0.0.1:88
 
 ## 豆包工作 / Claude 接入说明
 
-- **豆包工作（`doubao-work`，API 版，非客户端版）**：
-  - 真正的豆包工作桌面客户端已安装：`/Applications/DoubaoWork.app`，Bundle ID `com.work.pc.doubao`，版本 `2.42.17`（由 `www.doubao.com/service/settings/v3/?device_platform=web&brand=doubaowork&aid=1044603` 的官方下载清单取得）。客户端需要登录：飞书一键登录 / 手机号登录 / 扫码登录（打开豆包或飞书 App）；当前停在登录弹窗，**未登录**，因此客户端 GUI 自动化派活暂不可用（`~/Library/Application Support/DoubaoWork` 是 Chromium 本地 profile，未登录读不到任务记录）。
-  - 为满足「桥能真正派活并读回结果」，桥把 `doubao-work` 注册为**火山方舟 API 兜底版**：`doubao_work_ark.py` 调 `https://ark.cn-beijing.volces.com/api/v3/chat/completions`，默认模型 `doubao-seed-2-1-lite-260915`（账户已开通的 doubao-seed chat 模型；可用请求里的 `model` 或环境变量 `DOUBAO_WORK_ARK_MODEL` 覆盖）。`/status` 里明确标注 `mode=api-fallback`、`api_version=true`、`not_client`。
-  - API Key 从环境变量 `ARK_API_KEY` 或 `~/.muse/ark.env` 读取；桥不返回、不记录 key。`/status` 的 `available` 取决于脚本存在且 key 已配置。
-  - `reply` 续聊由桥重放上文并在同一次请求里带上，任务字段 `conversation=simulated`；`sessions`/`session` 读桥保存的轮次（`GET /sessions/doubao-work/<id>`）。
-  - 记忆：派发时注入最新 `handoff/*-latest.md` 与 `USER.md` 摘要；任务结束桥写回 `log/`、`projects/agent-bridge.md`、`handoff/doubao-work-latest.md` 并本地 commit（不 push）。API 版没有本地文件/工具能力，不能声称已读写文件。
-  - 成本量级：`doubao-seed-2-1-lite` 公开列表价约输入 ¥0.8 / 百万 tokens、输出 ¥2.7 / 百万 tokens（缓存命中 ¥0.16 / 百万）；默认 `thinking=disabled`。实测含共享记忆上下文（约 1.4k 输入 + 50 输出）约 **¥0.0012/次**；一般短任务约 ¥0.001–0.02 量级，实际以火山方舟账单为准。任务返回 `usage` 与 `cost_estimate_cny`。
-  - 旧的消费级豆包桌面端 `doubao`（`doubao_driver.py` GUI 自动化）已从桥注册表移除；`doubao_driver.py` 文件仅作为遗留保留在仓库，不再注册。
+- **豆包工作（`doubao-work`，桌面客户端 GUI 自动化）**：
+  - 客户端：`/Applications/DoubaoWork.app`，Bundle ID `com.work.pc.doubao`，版本 `2.42.17`。需先打开客户端并登录（飞书一键登录 / 手机号 / 扫码）；运行桥的 Python 需有「辅助功能」权限，且 `~/.agent-bridge/venv` 装好 `pyobjc-framework-Quartz` 与 `pyobjc-framework-Cocoa`。
+  - 桥使用 `doubao_work_driver.py`（macOS Accessibility `AXUIElement` + Quartz 鼠标事件）驱动 App：点「新工作任务」、把任务写入输入框、点发送、从对话区读取回复；`reply` 按桥保存的 `session_id -> 会话标题` 映射回到侧栏历史会话续聊。驱动不读取 Cookies、Login Data、Local State、token 或 Keychain。
+  - 会话可见性：对话显示在豆包工作 App 侧栏；`GET /sessions?agent=doubao-work` / `GET /sessions/doubao-work/<id>` 通过 GUI 读取侧栏与对话内容，任务字段 `conversation=gui`。会话映射保存在 `~/.agent-bridge/doubao_work_sessions.json`；同一时间只操作一个窗口，驱动用 `~/.agent-bridge/doubao_work_driver.lock` 对多个 `doubao-work` 任务串行排队。
+  - 本地数据位置（只读调研，不读凭据）：App 的 agent 工作区在 `~/Library/Application Support/DoubaoWork/Default/.doubaowork/agent_mode/workspace/`（`.sessions/<conversation_id>/board.md`、`agents/*/system/{assignment.md,trajectory.jsonl}`、`.skills/`）；聊天/任务状态在 `~/Library/Application Support/DoubaoWork/Default/saman_shell_db_storage/` 与 `IndexedDB/chrome_doubaowork-chat_0.indexeddb.leveldb/`；每个任务的项目目录在 `~/DoubaoWork/chats/YYYY-MM-DD/<slug>/`。不要读取 `Cookies`、`Login Data`、`Local State` 等凭据/密钥文件。
+  - 记忆：任务结束桥写回共享库 `log/`、`projects/agent-bridge.md`、`handoff/doubao-work-latest.md` 并本地 commit（不 push）；为避免干扰桌面端对话标题和节省额度，桥不把共享记忆注入 GUI prompt，需要上下文时请在任务里写清楚。
+  - `/status` 显示 `mode=gui-automation`、客户端路径/版本、driver 与 Python；`/usage` 只读 App 界面上的额度提示文案（`quota.available=false`，不编造剩余额度）。额度和限制以豆包工作客户端为准；界面结构依赖当前 2.42.17，App 大更新后可能需要调整选择器。
+  - 旧的消费级豆包桌面端 `doubao` 已从桥注册表移除（`AGENT_ORDER`/`/status`/`/usage`/`/sessions`/派发均不可用）；`doubao_driver.py` 文件仅作为遗留保留在仓库，不再注册。
 - **Claude（`claude`）**：若本机有 Claude Code CLI（`claude` 在 PATH 中，或 `~/.local/bin/claude` 包装脚本指向已有 CLI），桥直接使用 `claude -p --output-format stream-json --verbose`，全权限模式加 `--dangerously-skip-permissions`，新会话 `--session-id`、续聊 `--resume <session-id>`，会话文件在 `~/.claude/projects/`。
   - 前提：CLI 已登录 Claude Code（交互式运行 `claude` 后 `/login`，或使用本机已有登录态）。桥不读取/不保存任何凭据。
   - 若派发返回 `Not logged in · Please run /login`，说明本机 CLI 尚未登录；登录后无需重启桥即可使用。

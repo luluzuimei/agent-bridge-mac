@@ -45,24 +45,15 @@ AGENT_FALLBACK_PATHS = {
 # the task `model` field or the DEVIN_MODEL environment variable overrides it.
 DEVIN_DEFAULT_MODEL = "claude-opus-5-6-medium"
 DEVIN_DB = Path.home() / ".local" / "share" / "devin" / "cli" / "sessions.db"
-# Volcengine Ark API fallback for the doubao-work agent. The real DoubaoWork
-# desktop client (com.work.pc.doubao) is installed but requires QR/phone login,
-# so the bridge dispatches through Ark's doubao-seed chat API instead.
+# DoubaoWork desktop client (豆包工作, com.work.pc.doubao) via macOS Accessibility
+# GUI automation. Requires an installed, logged-in desktop app and a Python
+# interpreter with pyobjc (normally ~/.agent-bridge/venv).
 DOUBAO_WORK_CLIENT_PATHS = [Path("/Applications/DoubaoWork.app")]
-DOUBAO_WORK_ARK_URL = "https://ark.cn-beijing.volces.com/api/v3/chat/completions"
-DOUBAO_WORK_ARK_MODEL = "doubao-seed-2-1-lite-260915"
 DOUBAO_WORK_SESSION_NOTE = (
-    "doubao-work 走火山方舟 API 兜底（API 版，不是豆包工作桌面客户端）。"
-    "桌面客户端 /Applications/DoubaoWork.app 已安装但停在登录弹窗（需飞书/手机号/扫码登录）。"
-    "API 没有服务端会话，续聊由桥把上文重新放进同一次请求，conversation=simulated。"
-)
-DOUBAO_WORK_SYSTEM_PROMPT = (
-    "你是 agent 桥里的 doubao-work agent，通过火山方舟 API 调用豆包 Seed 模型"
-    "（这是 API 版，不是豆包工作桌面客户端）。"
-    "你可以回答问题、分析、写作、给代码建议，但没有本地文件、桌面或工具调用能力；"
-    "不要声称已读写本地文件或执行命令，需要改文件/跑命令时请在回答里说明由主会话或用户执行。"
-    "任务完成后桥会自动把结果写回共享记忆库。回答用中文，先给结论，简洁清楚；"
-    "禁止输出任何 API key、token 或密码。"
+    "doubao-work 通过 macOS Accessibility 驱动已登录的豆包工作桌面客户端"
+    "（/Applications/DoubaoWork.app，bundle id com.work.pc.doubao），"
+    "会话显示在豆包工作侧栏；list/read 通过 GUI 驱动读取界面，"
+    "桥保存 session_id -> 会话标题映射。客户端没有公开 CLI/API。"
 )
 # Where each agent's conversation actually lives / is visible. Kept factual so the
 # caller knows whether a bridge task will show up in an app, a CLI, or only on disk.
@@ -73,7 +64,7 @@ AGENT_VISIBILITY = {
     "grok": "Grok CLI session store (~/.grok/sessions/<encoded-cwd>/<session-id>); visible to `grok sessions list` and `/resume`; no separate desktop app thread sync",
     "gemini": "Gemini CLI session store (~/.gemini/tmp/<project>/chats/session-*.jsonl); visible via `gemini --list-sessions` / `-r`; not a desktop app conversation",
     "antigravity": "agy CLI conversation store (~/.gemini/antigravity-cli + ~/.gemini/antigravity); print-mode sessions may not appear in `agy conversations list` or the Antigravity desktop app unless include-headless is enabled",
-    "doubao-work": "Volcengine Ark chat completions API, doubao-seed-2-1-lite-260915 (API fallback, NOT the DoubaoWork desktop client; the client /Applications/DoubaoWork.app is installed but needs QR/phone login); conversations are bridge-saved (simulated)",
+    "doubao-work": "DoubaoWork desktop app (豆包工作 / DoubaoWork.app, com.work.pc.doubao) via macOS Accessibility GUI automation; conversations appear in the app sidebar; requires logged-in app + Accessibility permission; the consumer/work app has no official CLI/API",
     "claude": "Claude Code CLI session store (~/.claude/projects/<encoded-cwd>/<session-id>.jsonl); visible via `claude --resume`; Claude Desktop app chats are separate",
     "devin": "Devin CLI session store (~/.local/share/devin/cli/sessions.db); visible via `devin list` in the task cwd and `devin --resume <session_id>`; Devin Desktop chats may be separate",
     "bailian": "Tool agent. bl 2.27.1 has no local persistent chat session. Natural language is one `bl text chat` call; reply replays prior turns (conversation=simulated). `flow-agent call --session-id` and `managed-agent session send` are real server sessions but need an existing app or agents.yaml; the bridge does not create either.",
@@ -137,29 +128,23 @@ def app_bundle_version(app_path):
     except Exception:
         return None
 
-def doubao_work_ark_path():
-    here = Path(__file__).resolve().parent / "doubao_work_ark.py"
+def doubao_work_driver_path():
+    here = Path(__file__).resolve().parent / "doubao_work_driver.py"
     if here.is_file():
         return str(here)
-    alt = HOME / "app" / "doubao_work_ark.py"
+    alt = HOME / "app" / "doubao_work_driver.py"
     if alt.is_file():
         return str(alt)
     return None
 
-def doubao_work_ark_key():
-    """Read the Ark API key without logging or exposing it. Empty string if absent."""
-    v = os.environ.get("ARK_API_KEY", "").strip()
-    if v:
-        return v
-    f = Path.home() / ".muse" / "ark.env"
-    try:
-        for line in f.read_text(errors="replace").splitlines():
-            line = line.strip()
-            if line.startswith("ARK_API_KEY="):
-                return line.split("=", 1)[1].strip().strip('"').strip("'")
-    except Exception:
-        pass
-    return ""
+def doubao_work_python():
+    home = Path.home()
+    for p in (home / ".agent-bridge" / "venv" / "bin" / "python",
+              home / "venv" / "bin" / "python",
+              Path("/usr/bin/python3")):
+        if p.exists():
+            return str(p)
+    return None
 
 def redact_secrets(s):
     s = str(s or "")
@@ -964,38 +949,23 @@ def build_cmd(t):
             cmd += ["--quiet"]
         return cmd, None
     if agent == "doubao-work":
-        script = doubao_work_ark_path()
-        if not script:
-            return None, "doubao_work_ark.py not found next to agent_bridge.py (deploy helper file too)"
-        if not doubao_work_ark_key():
-            return None, "ARK_API_KEY not configured (set env or ~/.muse/ark.env)"
-        model = (t.get("model") or os.environ.get("DOUBAO_WORK_ARK_MODEL") or DOUBAO_WORK_ARK_MODEL).strip()
-        t["model"] = model
-        t["conversation"] = "simulated"
-        t["api_version"] = True
-        t["not_client"] = "Volcengine Ark API fallback, not the DoubaoWork desktop client"
-        messages = [{"role": "system", "content": DOUBAO_WORK_SYSTEM_PROMPT}]
+        drv = doubao_work_driver_path()
+        py = doubao_work_python()
+        if not drv:
+            return None, "doubao_work_driver.py not found next to agent_bridge.py (deploy helper file too)"
+        if not py:
+            return None, "python interpreter for DoubaoWork GUI driver not found"
+        if not doubao_work_client_path():
+            return None, "DoubaoWork desktop app not installed (expected /Applications/DoubaoWork.app)"
+        sid = t.get("resume_thread") or t.get("new_session_id") or str(uuid.uuid4())
+        t["conversation"] = "gui"
+        t["session_note"] = DOUBAO_WORK_SESSION_NOTE
+        cmd = [py, drv, "task", "--cwd", t["cwd"],
+               "--timeout", str(int(t.get("timeout_s", 1800)))]
         if t.get("resume_thread"):
-            for old in bailian_turns(t["resume_thread"], skip_id=t.get("id"), agent="doubao-work"):
-                messages.append({"role": "user", "content": (old.get("prompt") or "")[:4000]})
-                messages.append({"role": "assistant",
-                                 "content": redact_secrets(old.get("final") or old.get("error") or "")[:4000]})
-        user = t["prompt"]
-        brief = memory_brief("doubao-work")
-        if brief:
-            user = brief + "\n\n【用户任务】\n" + user
-            t["memory_injected"] = True
-        messages.append({"role": "user", "content": user})
-        msg_path = HOME / "prompts" / (t["id"] + "-messages.json")
-        try:
-            msg_path.parent.mkdir(parents=True, exist_ok=True)
-            msg_path.write_text(json.dumps(messages, ensure_ascii=False), encoding="utf-8")
-        except Exception as e:
-            return None, "failed to write doubao-work messages file: " + redact_secrets(str(e))[:300]
-        t["_doubao_work_prompt_file"] = str(msg_path)
-        timeout = max(30, min(int(t.get("timeout_s", 1800)) - 10, 600))
-        cmd = [sys.executable, script, "chat", "--messages-file", str(msg_path),
-               "--model", model, "--timeout", str(timeout)]
+            cmd += ["--resume", sid]
+        else:
+            cmd += ["--session-id", sid]
         return cmd, None
     return None, "unknown agent"
 
@@ -1171,7 +1141,7 @@ def run_task(t):
             stderr_lines.append(redact_secrets(ln.rstrip())[:500])
     threading.Thread(target=drain_err, daemon=True).start()
     try:
-        if agent in ("gemini", "antigravity", "devin", "bailian", "doubao-work"):
+        if agent in ("gemini", "antigravity", "devin", "bailian"):
             # These CLIs take the prompt as an argument or a prompt file; closing
             # stdin avoids gemini prepending piped stdin and stops devin/bl waiting on it.
             proc.stdin.close()
@@ -1193,6 +1163,8 @@ def run_task(t):
         for key in ("thread_id", "session_id", "sessionId", "conversation_id", "conversationId"):
             if isinstance(ev.get(key), str) and ev[key]:
                 t["thread_id"] = ev[key]
+        if isinstance(ev.get("session_title"), str) and ev["session_title"]:
+            t["session_title"] = redact_secrets(ev["session_title"])[:300]
         sess = ev.get("session") or {}
         if isinstance(sess, dict) and isinstance(sess.get("sessionId"), str) and sess["sessionId"]:
             t["thread_id"] = sess["sessionId"]
@@ -1264,15 +1236,6 @@ def run_task(t):
                 final = redact_secrets(got)[:8000]
             if isinstance(ev.get("usage"), dict):
                 t["usage"] = normalize_usage(ev["usage"])
-        if agent == "doubao-work":
-            if isinstance(ev.get("usage"), dict):
-                t["usage"] = normalize_usage(ev["usage"])
-            if isinstance(ev.get("cost_estimate_cny"), (int, float)):
-                t["cost_estimate_cny"] = ev["cost_estimate_cny"]
-            if isinstance(ev.get("ark_model"), str) and ev["ark_model"]:
-                t["ark_model"] = ev["ark_model"]
-            if isinstance(ev.get("result"), str) and ev["result"].strip():
-                final = redact_secrets(ev["result"])[:8000]
         if agent == "antigravity":
             for k in ("response", "text", "output", "answer"):
                 if isinstance(ev.get(k), str) and ev[k].strip():
@@ -1820,6 +1783,57 @@ def read_bailian_session(session_id, agent="bailian", note=None):
             "conversation": "simulated",
             "note": note if note is not None else (BAILIAN_SESSION_NOTE if agent == "bailian" else DOUBAO_WORK_SESSION_NOTE)}
 
+def _doubao_work_driver_call(args, timeout=20, input_text=None, max_out=2_000_000):
+    drv = doubao_work_driver_path()
+    py = doubao_work_python()
+    if not drv or not py:
+        return {"error": "DoubaoWork GUI driver not available"}
+    try:
+        r = subprocess.run([py, drv] + args, input=input_text, capture_output=True,
+                           text=True, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        return {"error": "DoubaoWork GUI driver timeout"}
+    except Exception as e:
+        return {"error": redact_secrets(str(e))[:500]}
+    out = (r.stdout or "").strip()
+    if len(out) > max_out:
+        out = out[-max_out:]
+    for line in reversed(out.splitlines()):
+        line = line.strip()
+        if not line.startswith("{"):
+            continue
+        try:
+            obj = json.loads(line)
+            if isinstance(obj, dict):
+                if obj.get("error"):
+                    obj["error"] = redact_secrets(str(obj["error"]))[:1000]
+                return obj
+        except Exception:
+            continue
+    msg = redact_secrets(((r.stderr or "") + "\n" + out).strip())[-1000:]
+    return {"error": msg or "DoubaoWork GUI driver failed"}
+
+def list_doubao_work_sessions(limit=30):
+    res = _doubao_work_driver_call(["list"], timeout=20)
+    if res.get("error"):
+        return []
+    return (res.get("sessions") or [])[:limit]
+
+def read_doubao_work_session(session_id):
+    res = _doubao_work_driver_call(["read", "--session", session_id], timeout=35)
+    if res.get("error"):
+        e = str(res["error"])
+        low = e.lower()
+        if "not found" in low or "session not found" in low or "conversation not found" in low:
+            return None
+        return {"agent": "doubao-work", "session_id": session_id, "messages": [],
+                "conversation": "gui", "error": e}
+    res.setdefault("agent", "doubao-work")
+    res.setdefault("session_id", session_id)
+    res.setdefault("messages", [])
+    res.setdefault("conversation", "gui")
+    return res
+
 def list_sessions(agent, limit=30):
     if agent == "grok":
         return list_grok_sessions(limit)
@@ -1830,7 +1844,7 @@ def list_sessions(agent, limit=30):
     if agent == "bailian":
         return list_bailian_sessions(limit)
     if agent == "doubao-work":
-        return list_bailian_sessions(limit, agent="doubao-work")
+        return list_doubao_work_sessions(limit)
     items = []
     for f in session_files(agent)[:200]:
         sid, msgs = parse_session(agent, f, max_messages=20)
@@ -1855,7 +1869,7 @@ def read_session(agent, session_id):
     if agent == "bailian":
         return read_bailian_session(session_id)
     if agent == "doubao-work":
-        return read_bailian_session(session_id, agent="doubao-work", note=DOUBAO_WORK_SESSION_NOTE)
+        return read_doubao_work_session(session_id)
     for f in session_files(agent)[:500]:
         if session_id in f.name:
             sid, msgs = parse_session(agent, f)
@@ -2301,28 +2315,15 @@ def antigravity_usage():
             "note": "agy reads quota from its signed-in Google account; errors here are returned verbatim (sanitized) rather than guessed."}
 
 def doubao_work_usage():
-    client = doubao_work_client_path()
-    key_ok = bool(doubao_work_ark_key())
-    return {
-        "source": "Volcengine Ark chat completions API (API fallback; NOT the DoubaoWork desktop client)",
-        "api_version": True,
-        "model_default": DOUBAO_WORK_ARK_MODEL,
-        "api_key_configured": key_ok,
-        "endpoint": DOUBAO_WORK_ARK_URL,
-        "conversation": "simulated",
-        "client_installed": bool(client),
-        "client_path": client,
-        "client_version": app_bundle_version(client),
-        "client_login": "登录弹窗（飞书一键登录/手机号/扫码）— 当前未登录，客户端 GUI 派活不可用",
-        "pricing_cny_per_million_tokens": {
-            "input": 0.8, "output": 2.7, "cached_input": 0.16,
-            "note": "doubao-seed-2-1-lite 公开列表价，仅量级估算；实际以火山方舟账单为准",
-        },
-        "quota": {
-            "available": False,
-            "reason": "火山方舟 API 无免鉴权余额查询接口；桥按任务 usage 统计 token 并估算费用，不猜测余额。",
-        },
-    }
+    res = _doubao_work_driver_call(["usage"], timeout=20)
+    if res.get("error"):
+        return {"source": "DoubaoWork desktop app UI (豆包工作; no public CLI/API)",
+                "conversation": "gui",
+                "quota": {"available": False,
+                          "reason": "豆包工作桌面端无公开额度接口；驱动读取界面失败：" + str(res["error"])},
+                "ui_hints": [], "note": "额度未知，不编造。"}
+    res.setdefault("conversation", "gui")
+    return res
 
 def claude_usage():
     zero = {"input_tokens": 0, "output_tokens": 0,
@@ -2802,24 +2803,19 @@ class Handler(BaseHTTPRequestHandler):
             agents = {}
             for name in AGENT_ORDER:
                 if name == "doubao-work":
-                    script = doubao_work_ark_path()
-                    client = doubao_work_client_path()
-                    key_ok = bool(doubao_work_ark_key())
+                    app_path = doubao_work_client_path()
+                    drv = doubao_work_driver_path()
+                    py = doubao_work_python()
                     agents[name] = {
-                        "path": script,
-                        "version": None,
-                        "available": bool(script and key_ok),
-                        "mode": "api-fallback",
-                        "api_version": True,
-                        "not_client": "Volcengine Ark API fallback, NOT the DoubaoWork desktop client",
-                        "model": (os.environ.get("DOUBAO_WORK_ARK_MODEL") or DOUBAO_WORK_ARK_MODEL),
-                        "endpoint": DOUBAO_WORK_ARK_URL,
-                        "api_key_configured": key_ok,
-                        "conversation": "simulated",
-                        "client_installed": bool(client),
-                        "client_path": client,
-                        "client_version": app_bundle_version(client),
-                        "client_login": "登录弹窗（飞书一键登录/手机号/扫码）— 当前未登录，客户端 GUI 派活不可用",
+                        "path": app_path,
+                        "version": app_bundle_version(app_path),
+                        "available": bool(app_path and drv and py),
+                        "mode": "gui-automation",
+                        "bundle_id": "com.work.pc.doubao",
+                        "driver": drv,
+                        "python": py,
+                        "conversation": "gui",
+                        "client_path": app_path,
                         "visibility": AGENT_VISIBILITY.get(name, ""),
                     }
                     continue

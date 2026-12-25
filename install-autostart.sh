@@ -8,7 +8,7 @@ if [ $# -eq 0 ]; then
   exit 1
 fi
 mkdir -p "$HOME/.agent-bridge/app" "$HOME/.agent-bridge/logs" "$HOME/Library/LaunchAgents"
-cp agent_bridge.py doubao_driver.py doubao_work_ark.py run-forever.sh "$HOME/.agent-bridge/app/"
+cp agent_bridge.py doubao_work_driver.py run-forever.sh "$HOME/.agent-bridge/app/"
 chmod +x "$HOME/.agent-bridge/app/run-forever.sh"
 : > "$HOME/.agent-bridge/roots.txt"
 for d in "$@"; do
