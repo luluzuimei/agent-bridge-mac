@@ -1,24 +1,25 @@
 #!/usr/bin/env python3
-"""Muse -> Mac coding-agent bridge (Codex / CodeBuddy / dsh / Grok / Gemini / Antigravity / Doubao / Claude). Stdlib only.
+"""Muse -> Mac coding-agent bridge (Codex / CodeBuddy / dsh / Grok / Gemini / Antigravity / Doubao / Claude / Devin / Bailian). Stdlib only.
 
 Binds 127.0.0.1 only; expose via a tunnel you control.
 Auth: Bearer token from ~/.agent-bridge/token (created once, chmod 600).
 Tasks may only run inside --root directories given at startup.
 """
-import argparse, base64, json, os, plistlib, re, secrets, shutil, signal, sqlite3, subprocess, sys, threading, time, uuid
+import argparse, base64, json, os, plistlib, re, secrets, shlex, shutil, signal, sqlite3, subprocess, sys, threading, time, uuid
 from datetime import datetime
 from urllib.parse import urlparse, parse_qs, unquote
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-HOME = Path.home() / ".agent-bridge"
+# AGENT_BRIDGE_HOME isolates a probe process from the production task store.
+HOME = Path(os.environ.get("AGENT_BRIDGE_HOME") or (Path.home() / ".agent-bridge"))
 TASKS_DIR = HOME / "tasks"
 TOKEN_FILE = HOME / "token"
 MAX_PROMPT = 200_000
 SANDBOXES = {"read-only", "workspace-write", "full"}
-AGENT_ORDER = ("codex", "codebuddy", "dsh", "grok", "gemini", "antigravity", "doubao", "claude")
+AGENT_ORDER = ("codex", "codebuddy", "dsh", "grok", "gemini", "antigravity", "doubao", "claude", "devin", "bailian")
 AGENTS = set(AGENT_ORDER)
-AGENT_ALIASES = {"agy": "antigravity"}
+AGENT_ALIASES = {"agy": "antigravity", "bl": "bailian"}
 AGENT_BINS = {
     "codex": ("codex",),
     "codebuddy": ("codebuddy", "cbc"),
@@ -27,13 +28,22 @@ AGENT_BINS = {
     "gemini": ("gemini",),
     "antigravity": ("agy",),
     "claude": ("claude",),
+    "devin": ("devin",),
+    "bailian": ("bl",),
 }
 AGENT_FALLBACK_PATHS = {
     "grok": [Path.home() / ".local" / "bin" / "grok"],
     "gemini": [Path("/opt/homebrew/bin/gemini")],
     "antigravity": [Path("/opt/homebrew/bin/agy"), Path.home() / ".local" / "bin" / "agy"],
     "claude": [Path.home() / ".local" / "bin" / "claude"],
+    "devin": [Path.home() / ".local" / "bin" / "devin"],
+    "bailian": [Path.home() / ".local" / "npm-global" / "bin" / "bl",
+                Path.home() / ".local" / "bin" / "bl"],
 }
+# Devin CLI has no subscription-quota command. Dispatch uses this Claude UID unless
+# the task `model` field or the DEVIN_MODEL environment variable overrides it.
+DEVIN_DEFAULT_MODEL = "claude-opus-5-6-medium"
+DEVIN_DB = Path.home() / ".local" / "share" / "devin" / "cli" / "sessions.db"
 DOUBAO_APP_PATHS = [
     Path("/Applications/Doubao 2.app"),
     Path("/Applications/Doubao.app"),
@@ -49,7 +59,33 @@ AGENT_VISIBILITY = {
     "antigravity": "agy CLI conversation store (~/.gemini/antigravity-cli + ~/.gemini/antigravity); print-mode sessions may not appear in `agy conversations list` or the Antigravity desktop app unless include-headless is enabled",
     "doubao": "Doubao desktop app (豆包 / Doubao 2.app) via macOS Accessibility UI automation; conversations appear in the app sidebar; consumer app has no official CLI/API",
     "claude": "Claude Code CLI session store (~/.claude/projects/<encoded-cwd>/<session-id>.jsonl); visible via `claude --resume`; Claude Desktop app chats are separate",
+    "devin": "Devin CLI session store (~/.local/share/devin/cli/sessions.db); visible via `devin list` in the task cwd and `devin --resume <session_id>`; Devin Desktop chats may be separate",
+    "bailian": "Tool agent. bl 2.27.1 has no local persistent chat session. Natural language is one `bl text chat` call; reply replays prior turns (conversation=simulated). `flow-agent call --session-id` and `managed-agent session send` are real server sessions but need an existing app or agents.yaml; the bridge does not create either.",
 }
+MEMORY_ROOT = Path.home() / "Projects" / "agent-memory"
+BAILIAN_CHAT_MODEL = "qwen-flash"
+BAILIAN_SESSION_NOTE = (
+    "bl 2.27.1 没有本地持久对话 agent（没有 bl agent/run 这种常驻会话）。"
+    "text chat 是单次模型调用，没有服务端 session id。"
+    "flow-agent call --session-id 与 managed-agent session send 需要已经存在的应用或 agents.yaml，桥不创建、不猜测这些 id。"
+    "自然语言派发走 bl text chat；reply 把桥保存的上文重新放进同一次请求，conversation=simulated。"
+    "以 bl 子命令开头的派发会原样执行并返回输出。"
+)
+BAILIAN_RESOURCES = frozenset("""
+auth text embedding rerank batch omni image video vision decision parsex config
+update app flow-agent memory knowledge mcp connector search speech file console
+agents benefit usage billing pipeline advisor doctor model cmodel workspace quota
+monitor log alert permission dataset eval finetune deploy token-plan ticket plugin
+skill managed-agent sandbox
+""".split())
+BAILIAN_BLOCKED = (
+    ("auth", "login"),
+    ("auth", "logout"),
+    ("auth", "generate-access-token"),
+    ("config", "set"),
+    ("managed-agent", "destroy"),
+    ("managed-agent", "vault", "credential"),
+)
 
 def canonical_agent(name):
     n = (name or "codex").strip().lower()
@@ -104,6 +140,8 @@ def redact_secrets(s):
     s = str(s or "")
     s = re.sub(r"(?i)(bearer\s+)[A-Za-z0-9._~+/=-]+", r"\1<redacted>", s)
     s = re.sub(r"\b(AIza[0-9A-Za-z_\-]{8,}|sk-[A-Za-z0-9_\-]{8,}|xai-[A-Za-z0-9_\-]{8,}|gh[opsu]_[A-Za-z0-9_]{8,}|github_pat_[A-Za-z0-9_]{8,})\b", "<redacted>", s)
+    s = re.sub(r"(?i)(api[_-]?key|access[_-]?token|refresh[_-]?token|secret|authorization)(['\"\s:=]+)[^'\"\s,}]+", r"\1\2<redacted>", s)
+    s = re.sub(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}", "<redacted-email>", s)
     return s
 
 def normalize_usage(u):
@@ -120,6 +158,10 @@ def normalize_usage(u):
             out["output_tokens"] = out["outputTokens"]
         elif isinstance(out.get("output"), (int, float)):
             out["output_tokens"] = out["output"]
+    if "input_tokens" not in out and isinstance(out.get("prompt_tokens"), (int, float)):
+        out["input_tokens"] = out["prompt_tokens"]
+    if "output_tokens" not in out and isinstance(out.get("completion_tokens"), (int, float)):
+        out["output_tokens"] = out["completion_tokens"]
     if "total_tokens" not in out and isinstance(out.get("total"), (int, float)):
         out["total_tokens"] = out["total"]
     return out
@@ -158,7 +200,521 @@ def agent_env(t):
         env["DEEPSEEK_API_KEY"] = (HOME / "dsh-key").read_text().strip()
     if agent == "gemini":
         env = load_gemini_env(env)
+    if agent == "bailian":
+        # DashScope is reached directly. Do not inherit a local proxy meant for other CLIs.
+        for k in list(env):
+            if k.lower() in ("http_proxy", "https_proxy", "all_proxy"):
+                env.pop(k, None)
+        env["NO_PROXY"] = "*"
+        env["no_proxy"] = "*"
     return env
+
+def devin_resolved_model(t):
+    requested = (t.get("model") or "").strip()
+    if requested:
+        return requested
+    return (os.environ.get("DEVIN_MODEL") or DEVIN_DEFAULT_MODEL).strip()
+
+def devin_permission_mode(sandbox):
+    # Bridge default sandbox is "full". That maps to Devin's dangerous mode,
+    # the same full-permission convention used for the other agents.
+    if sandbox == "full":
+        return "dangerous"
+    if sandbox == "workspace-write":
+        return "accept-edits"
+    return "normal"
+
+def _cleanup_devin_prompt(t):
+    if not isinstance(t, dict):
+        return
+    for key in ("_devin_prompt_file", "_bailian_prompt_file"):
+        p = t.pop(key, None)
+        if not p:
+            continue
+        try:
+            Path(p).unlink()
+        except Exception:
+            pass
+
+def _devin_db():
+    if not DEVIN_DB.exists():
+        return None
+    try:
+        return sqlite3.connect(f"file:{DEVIN_DB}?mode=ro", uri=True, timeout=2)
+    except Exception:
+        return None
+
+def devin_session_ids():
+    con = _devin_db()
+    if not con:
+        return set()
+    try:
+        return {row[0] for row in con.execute("select id from sessions") if row[0]}
+    except Exception:
+        return set()
+    finally:
+        con.close()
+
+_DEVIN_TOKEN_KEYS = ("input_tokens", "output_tokens", "total_tokens", "inputTokens",
+                     "outputTokens", "totalTokens", "thoughtTokens", "cachedReadTokens",
+                     "cachedWriteTokens", "cache_read_input_tokens", "cache_creation_input_tokens")
+
+def _collect_token_fields(obj, sink):
+    if isinstance(obj, dict):
+        if any(k in obj for k in _DEVIN_TOKEN_KEYS):
+            for k in _DEVIN_TOKEN_KEYS:
+                if isinstance(obj.get(k), (int, float)):
+                    sink[k] = obj[k]
+        for v in obj.values():
+            _collect_token_fields(v, sink)
+    elif isinstance(obj, list):
+        for v in obj:
+            _collect_token_fields(v, sink)
+
+def devin_session_token_usage(session_id):
+    """Last numeric token fields found in session metadata. None if the store has none."""
+    if not session_id:
+        return None
+    con = _devin_db()
+    if not con:
+        return None
+    try:
+        rows = con.execute(
+            "select metadata from message_nodes where session_id=? order by node_id",
+            (session_id,)).fetchall()
+    except Exception:
+        return None
+    finally:
+        con.close()
+    found = {}
+    for (meta,) in rows:
+        if not meta:
+            continue
+        try:
+            obj = json.loads(meta)
+        except Exception:
+            continue
+        _collect_token_fields(obj, found)
+    if not found:
+        return None
+    return normalize_usage(found)
+
+def devin_list_in(cwd):
+    exe = agent_exe("devin")
+    if not exe or not cwd:
+        return []
+    try:
+        r = subprocess.run([exe, "list", "--format", "json", "--process-model", "in-process"],
+                           capture_output=True, text=True, timeout=25, cwd=cwd)
+    except Exception:
+        return []
+    text = (r.stdout or "").strip()
+    if not text:
+        return []
+    data = None
+    try:
+        data = json.loads(text)
+    except Exception:
+        i, j = text.find("["), text.rfind("]")
+        if i >= 0 and j > i:
+            try:
+                data = json.loads(text[i:j + 1])
+            except Exception:
+                return []
+    if isinstance(data, dict):
+        data = data.get("sessions") or data.get("items") or []
+    return data if isinstance(data, list) else []
+
+def devin_pick_session(cwd, before_ids, resume_id=None):
+    if resume_id:
+        return resume_id
+    before_ids = set(before_ids or [])
+    cwd_res = None
+    try:
+        cwd_res = str(Path(cwd).expanduser().resolve()) if cwd else None
+    except Exception:
+        cwd_res = cwd
+    best, best_ts = None, -1
+    con = _devin_db()
+    if con:
+        try:
+            rows = con.execute(
+                "select id, working_directory, last_activity_at from sessions").fetchall()
+            for sid, wd, ts in rows:
+                if not sid or sid in before_ids:
+                    continue
+                if cwd_res and wd:
+                    try:
+                        same = str(Path(wd).expanduser().resolve()) == cwd_res
+                    except Exception:
+                        same = wd == cwd
+                    if not same:
+                        continue
+                ts = ts or 0
+                if ts >= best_ts:
+                    best, best_ts = sid, ts
+        except Exception:
+            pass
+        finally:
+            con.close()
+    if best:
+        return best
+    for it in devin_list_in(cwd):
+        if not isinstance(it, dict):
+            continue
+        sid = it.get("id") or it.get("session_id") or it.get("sessionId")
+        if sid and sid not in before_ids:
+            return sid
+    return None
+
+def devin_auth_summary():
+    """Login/plan only. Never return the raw `devin auth status` text (it contains account identifiers)."""
+    exe = agent_exe("devin")
+    if not exe:
+        return {"logged_in": False, "auth": "devin not found"}
+    r = _run([exe, "auth", "status"], timeout=20)
+    text = ((r.get("out") or "") + "\n" + (r.get("err") or ""))
+    low = text.lower()
+    logged = ("logged in" in low) and ("not logged" not in low) and ("logged out" not in low)
+    plan = tier = None
+    for line in text.splitlines():
+        s = line.strip()
+        key, _, val = s.partition(":")
+        key = key.strip().lower()
+        val = val.strip()
+        if key == "plan" and val:
+            plan = val[:80]
+        elif key == "tier" and val:
+            tier = val[:80]
+    if logged:
+        auth = "Logged in (via Devin)"
+    elif r.get("rc") not in (0, None) and not text.strip():
+        auth = "auth status failed"
+    else:
+        auth = "not logged in"
+    return {"logged_in": logged, "auth": auth, "plan": plan, "tier": tier}
+
+def memory_brief(agent):
+    """USER.md excerpt plus the newest handoff. Never reads outside the shared library."""
+    mem = MEMORY_ROOT
+    if not mem.is_dir():
+        return ""
+    parts = []
+    header = (
+        "【共享记忆自动注入（桥）】来源 ~/Projects/agent-memory/ 。"
+        "开工先读最新 handoff、USER.md、对应项目页、decisions.md 与 agents/%s.md。"
+        "禁止写入 token、密码、API key、服务器细节或私人聊天；不碰 ~/.ssh 和凭据目录；不 push 共享库。"
+        "任务结束后桥会写回 log、projects/agent-bridge.md 和 handoff/%s-latest.md，并在共享库做本地 commit。"
+        "用户任务如果明确要求改某个项目，再改那个项目并更新它的项目页。"
+    ) % (agent, agent)
+    parts.append(header)
+    hdir = mem / "handoff"
+    latest = None
+    if hdir.is_dir():
+        try:
+            cands = [p for p in hdir.glob("*-latest.md")
+                     if p.is_file() and not p.name.startswith("example")
+                     and not p.name.startswith(agent + "-")]
+            cands.sort(key=lambda x: x.stat().st_mtime, reverse=True)
+            if cands:
+                latest = cands[0]
+        except Exception:
+            latest = None
+    if latest:
+        try:
+            txt = latest.read_text(errors="replace")[:900].strip()
+            if txt:
+                parts.append("【最新 handoff：%s】\n%s" % (latest.name, txt))
+        except Exception:
+            pass
+    try:
+        user = (mem / "USER.md").read_text(errors="replace")[:900].strip()
+        if user:
+            parts.append("【USER.md 摘要】\n" + user)
+    except Exception:
+        pass
+    return "\n\n".join(parts)
+
+def _bailian_blocked(args):
+    for blocked in BAILIAN_BLOCKED:
+        if tuple(args[:len(blocked)]) == blocked:
+            return "bridge refuses this bl command (%s)" % " ".join(blocked)
+    for a in args:
+        low = a.lower()
+        if low in ("--api-key", "--verbose") or low.startswith("--api-key=") or low.startswith("--verbose="):
+            return "bridge refuses a bl flag that would expose credentials"
+    return None
+
+def bailian_classify(prompt):
+    """Return ('chat', None), ('cmd', argv), or ('error', message)."""
+    text = (prompt or "").strip()
+    forced = False
+    if text == "bl" or text.startswith("bl "):
+        forced = True
+        text = text[3:].strip()
+        if not text:
+            return "error", "empty bl command"
+    try:
+        args = shlex.split(text, posix=True)
+    except ValueError:
+        if forced:
+            return "error", "could not parse bl command"
+        return "chat", None
+    if not args:
+        if forced:
+            return "error", "empty bl command"
+        return "chat", None
+    if not forced and args[0] not in BAILIAN_RESOURCES:
+        return "chat", None
+    if args[0].startswith("-") or "/" in args[0] or args[0] in (".", ".."):
+        return "error", "bl command must start with a resource name"
+    err = _bailian_blocked(args)
+    if err:
+        return "error", err
+    return "cmd", args
+
+def bailian_final_text(obj):
+    if isinstance(obj, str) and obj.strip():
+        return obj.strip()
+    if isinstance(obj, list):
+        parts = [bailian_final_text(x) for x in obj]
+        parts = [p for p in parts if p]
+        return "\n".join(parts) if parts else None
+    if not isinstance(obj, dict):
+        return None
+    content = obj.get("content")
+    if isinstance(content, str) and content.strip():
+        return content.strip()
+    choices = obj.get("choices")
+    if isinstance(choices, list) and choices:
+        msg = (choices[0] or {}).get("message") if isinstance(choices[0], dict) else None
+        if isinstance(msg, dict) and isinstance(msg.get("content"), str) and msg["content"].strip():
+            return msg["content"].strip()
+    output = obj.get("output")
+    if isinstance(output, dict):
+        for k in ("text", "content", "message"):
+            if isinstance(output.get(k), str) and output[k].strip():
+                return output[k].strip()
+        got = bailian_final_text(output)
+        if got:
+            return got
+    for k in ("text", "result", "message", "answer"):
+        v = obj.get(k)
+        if isinstance(v, str) and v.strip():
+            return v.strip()
+    return deep_final_text(obj)
+
+def bailian_turns(session_id, skip_id=None):
+    if not session_id:
+        return []
+    with LOCK:
+        items = []
+        for t in TASKS.values():
+            if canonical_agent(t.get("agent")) != "bailian":
+                continue
+            if skip_id and t.get("id") == skip_id:
+                continue
+            sid = t.get("thread_id") or t.get("resume_thread") or t.get("new_session_id")
+            if sid != session_id:
+                continue
+            if t.get("status") not in ("done", "failed", "timeout", "cancelled"):
+                continue
+            items.append(dict(t))
+    items.sort(key=lambda t: t.get("created_at") or "")
+    return items
+
+def _bailian_env_no_proxy():
+    return agent_env({"agent": "bailian"})
+
+def bailian_auth_summary():
+    """Boolean only. Never return the raw auth payload (it can carry account identifiers)."""
+    exe = agent_exe("bailian")
+    if not exe:
+        return {"logged_in": False, "auth": "bl not found"}
+    try:
+        r = subprocess.run([exe, "auth", "status", "--output", "json", "--quiet"],
+                           capture_output=True, text=True, timeout=25, env=_bailian_env_no_proxy())
+    except Exception:
+        return {"logged_in": False, "auth": "auth status failed"}
+    blob = (r.stdout or "") + "\n" + (r.stderr or "")
+    i, j = blob.find("{"), blob.rfind("}")
+    authed = None
+    if i >= 0 and j > i:
+        try:
+            data = json.loads(blob[i:j + 1])
+            if isinstance(data, dict) and isinstance(data.get("authenticated"), bool):
+                authed = data["authenticated"]
+        except Exception:
+            authed = None
+    if authed is None:
+        authed = r.returncode == 0 and '"authenticated": true' in blob.replace(" ", "")
+    return {"logged_in": bool(authed),
+            "auth": "authenticated" if authed else "not authenticated"}
+
+def _json_object(text):
+    blob = text or ""
+    i, j = blob.find("{"), blob.rfind("}")
+    if i < 0 or j <= i:
+        i, j = blob.find("["), blob.rfind("]")
+    if i < 0 or j <= i:
+        return None
+    try:
+        return json.loads(blob[i:j + 1])
+    except Exception:
+        return None
+
+def _redact_obj(obj, depth=0):
+    if depth > 5:
+        return "<depth>"
+    if isinstance(obj, dict):
+        out = {}
+        for k, v in list(obj.items())[:40]:
+            if re.search(r"(?i)token|secret|password|api[_-]?key|authorization|cookie|credential", str(k)):
+                out[k] = "<redacted>"
+            else:
+                out[k] = _redact_obj(v, depth + 1)
+        return out
+    if isinstance(obj, list):
+        return [_redact_obj(v, depth + 1) for v in obj[:20]]
+    if isinstance(obj, str):
+        return redact_secrets(obj)[:500]
+    return obj
+
+_BAILIAN_USAGE_CACHE = {"t": 0, "data": None}
+
+def bailian_usage():
+    now_ts = time.time()
+    if _BAILIAN_USAGE_CACHE["data"] is not None and now_ts - _BAILIAN_USAGE_CACHE["t"] < 600:
+        return _BAILIAN_USAGE_CACHE["data"]
+    exe = agent_exe("bailian")
+    info = {
+        "source": "bl auth status (authenticated only) + bl benefit free-tier when the command succeeds",
+        "conversation": "simulated",
+        "note": BAILIAN_SESSION_NOTE,
+        "chat_model_default": BAILIAN_CHAT_MODEL,
+    }
+    if not exe:
+        info["quota"] = {"available": False, "reason": "bl not found"}
+        return info
+    auth = bailian_auth_summary()
+    info["logged_in"] = auth.get("logged_in")
+    info["auth"] = auth.get("auth")
+    try:
+        r = subprocess.run([exe, "benefit", "free-tier", "--output", "json", "--quiet"],
+                           capture_output=True, text=True, timeout=30, env=_bailian_env_no_proxy())
+    except Exception as e:
+        info["quota"] = {"available": False, "reason": redact_secrets(str(e))[:300]}
+        _BAILIAN_USAGE_CACHE.update(t=now_ts, data=info)
+        return info
+    obj = _json_object((r.stdout or "") + "\n" + (r.stderr or ""))
+    if r.returncode != 0 or obj is None:
+        err = redact_secrets(((r.stderr or "") + "\n" + (r.stdout or "")).strip())[:400]
+        info["quota"] = {"available": False,
+                         "reason": err or "bl benefit free-tier returned no parseable quota; remaining credit is not guessed"}
+    else:
+        info["quota"] = {"available": True, "free_tier": _redact_obj(obj)}
+    _BAILIAN_USAGE_CACHE.update(t=now_ts, data=info)
+    return info
+
+def _memory_marker(task_id):
+    return "<!-- bridge-task:%s -->" % task_id
+
+def memory_writeback(t):
+    """Append the shared-library log, project page, and handoff, then commit locally. Never pushes."""
+    if not isinstance(t, dict) or t.get("_memory_written"):
+        return
+    agent = canonical_agent(t.get("agent") or "")
+    if agent not in ("devin", "bailian"):
+        return
+    if t.get("status") in (None, "queued", "running"):
+        return
+    mem = MEMORY_ROOT
+    if not mem.is_dir():
+        t["memory_writeback"] = {"ok": False, "error": "memory library missing"}
+        t["_memory_written"] = True
+        return
+    t["_memory_written"] = True
+    task_id = t.get("id") or "unknown"
+    marker = _memory_marker(task_id)
+    day = time.strftime("%Y-%m-%d")
+    stamp = time.strftime("%Y-%m-%dT%H:%M:%S%z")
+    status = t.get("status") or "unknown"
+    session = t.get("thread_id") or t.get("resume_thread") or t.get("new_session_id") or ""
+    final = redact_secrets(t.get("final") or t.get("error") or "")[:240].replace("\n", " ")
+    prompt = redact_secrets(t.get("prompt") or "")[:160].replace("\n", " ")
+    conv = t.get("conversation") or ("native" if agent == "devin" else "simulated")
+    try:
+        log_path = mem / "log" / ("%s.md" % day)
+        log_path.parent.mkdir(parents=True, exist_ok=True)
+        prev = log_path.read_text(errors="replace") if log_path.exists() else "# %s 工作日志\n" % day
+        if marker not in prev:
+            entry = (
+                "\n- %s 桥写回 %s `%s` status=%s conversation=%s session=%s\n"
+                "  - prompt: %s\n  - result: %s\n"
+            ) % (marker, stamp, agent, status, conv, session or "-", prompt or "-", final or "-")
+            log_path.write_text(prev.rstrip() + "\n" + entry, encoding="utf-8")
+        handoff = mem / "handoff" / ("%s-latest.md" % agent)
+        handoff.write_text(
+            "\n".join([
+                "# Handoff: %s" % agent,
+                "",
+                "- updated: %s" % stamp,
+                "- agent: %s" % agent,
+                "- 项目: agent-bridge",
+                "",
+                "## 聊到哪",
+                "",
+                "桥任务 `%s` 已结束，status=%s，conversation=%s，session=%s。" % (
+                    task_id, status, conv, session or "无"),
+                "",
+                "## 结论",
+                "",
+                final or "无回复",
+                "",
+                "## 待办",
+                "",
+                "无（本条由桥在任务结束时写回）。",
+                "",
+                "## 上下文要点",
+                "",
+                "- prompt 摘要：%s" % (prompt or "-"),
+                "- 共享库只本地 commit，不 push。凭据不写入。",
+                "",
+            ]),
+            encoding="utf-8",
+        )
+        page = mem / "projects" / "agent-bridge.md"
+        page.parent.mkdir(parents=True, exist_ok=True)
+        page_txt = page.read_text(errors="replace") if page.exists() else "# agent-bridge\n"
+        if marker not in page_txt:
+            bullet = "\n- %s %s `%s` status=%s conversation=%s session=%s\n" % (
+                marker, stamp, agent, status, conv, session or "-")
+            page.write_text(page_txt.rstrip() + "\n" + bullet, encoding="utf-8")
+        rels = ["log/%s.md" % day, "handoff/%s-latest.md" % agent, "projects/agent-bridge.md"]
+        add = subprocess.run(["git", "-C", str(mem), "add", "--"] + rels,
+                             capture_output=True, text=True, timeout=20)
+        if add.returncode != 0:
+            t["memory_writeback"] = {"ok": False, "error": redact_secrets(add.stderr or add.stdout)[:300]}
+            save_task({k: v for k, v in t.items() if k != "proc"})
+            return
+        msg = "bridge: %s task %s writeback" % (agent, task_id)
+        commit = subprocess.run(["git", "-C", str(mem), "commit", "-m", msg, "--"] + rels,
+                                capture_output=True, text=True, timeout=30)
+        if commit.returncode != 0:
+            blob = (commit.stdout or "") + "\n" + (commit.stderr or "")
+            if "nothing to commit" in blob or "no changes added" in blob:
+                t["memory_writeback"] = {"ok": True, "commit": None, "reason": "no changes"}
+                return
+            t["memory_writeback"] = {"ok": False, "error": redact_secrets(blob)[:300]}
+            save_task({k: v for k, v in t.items() if k != "proc"})
+            return
+        sha = subprocess.run(["git", "-C", str(mem), "rev-parse", "--short", "HEAD"],
+                             capture_output=True, text=True, timeout=10)
+        t["memory_writeback"] = {"ok": True, "commit": (sha.stdout or "").strip(),
+                                 "paths": rels, "pushed": False}
+        save_task({k: v for k, v in t.items() if k != "proc"})
+    except Exception as e:
+        t["memory_writeback"] = {"ok": False, "error": redact_secrets(str(e))[:300]}
 
 def load_token():
     HOME.mkdir(parents=True, exist_ok=True)
@@ -186,7 +742,7 @@ def save_task(t):
     tmp.replace(TASKS_DIR / (t["id"] + ".json"))
 
 def public_task(t, events_tail=30):
-    out = {k: v for k, v in t.items() if k not in ("proc", "events")}
+    out = {k: v for k, v in t.items() if k not in ("proc", "events") and not str(k).startswith("_")}
     # events_tail=0 must mean no events: [-0:] would return the whole list,
     # which made /status an 85MB response and hung the remote-control space.
     out["events"] = t.get("events", [])[-events_tail:] if events_tail else []
@@ -289,6 +845,85 @@ def build_cmd(t):
         elif t.get("new_session_id"):
             cmd += ["--session-id", t["new_session_id"]]
         # Prompt is sent via stdin (no prompt positional); Claude Code reads stdin with -p.
+        return cmd, None
+    if agent == "devin":
+        exe = agent_exe("devin")
+        if not exe:
+            return None, "devin not found in PATH; expected ~/.local/bin/devin"
+        model = devin_resolved_model(t)
+        t["model"] = model
+        mode = devin_permission_mode(t.get("sandbox") or "full")
+        prompt_path = HOME / "prompts" / (t["id"] + ".txt")
+        body = t["prompt"]
+        brief = memory_brief("devin")
+        if brief:
+            body = brief + "\n\n【用户任务】\n" + body
+            t["memory_injected"] = True
+        try:
+            prompt_path.parent.mkdir(parents=True, exist_ok=True)
+            prompt_path.write_text(body, encoding="utf-8")
+        except Exception as e:
+            return None, "failed to write devin prompt file: " + redact_secrets(str(e))[:300]
+        t["_devin_prompt_file"] = str(prompt_path)
+        # -p is --print. --prompt-file keeps a long prompt out of argv.
+        # in-process keeps timeout/cancel on this process group.
+        cmd = [exe, "-p", "--prompt-file", str(prompt_path),
+               "--permission-mode", mode, "--model", model,
+               "--process-model", "in-process", "--verbosity", "0",
+               "--respect-workspace-trust", "false"]
+        if t.get("resume_thread"):
+            cmd += ["--resume", t["resume_thread"]]
+        t["conversation"] = "native"
+        return cmd, None
+    if agent == "bailian":
+        exe = agent_exe("bailian")
+        if not exe:
+            return None, "bl (bailian) not found in PATH; expected ~/.local/npm-global/bin/bl"
+        kind, payload = bailian_classify(t.get("prompt") or "")
+        if kind == "error":
+            return None, payload
+        t["session_note"] = BAILIAN_SESSION_NOTE
+        if kind == "chat":
+            model = (t.get("model") or os.environ.get("BAILIAN_CHAT_MODEL") or BAILIAN_CHAT_MODEL).strip()
+            t["model"] = model
+            messages = [{
+                "role": "system",
+                "content": "你在回答百炼 text chat 的一次请求。没有服务端会话。"
+                           "如果消息里有更早的轮次，那是桥注入的上文，用来模拟续聊。只回答最后一条用户消息。不要输出密钥。",
+            }]
+            if t.get("resume_thread"):
+                t["conversation"] = "simulated"
+                for old in bailian_turns(t["resume_thread"], skip_id=t.get("id")):
+                    messages.append({"role": "user", "content": (old.get("prompt") or "")[:4000]})
+                    messages.append({"role": "assistant",
+                                     "content": redact_secrets(old.get("final") or old.get("error") or "")[:4000]})
+            else:
+                t["conversation"] = "simulated"
+            user = t["prompt"]
+            brief = memory_brief("bailian")
+            if brief:
+                user = brief + "\n\n【用户任务】\n" + user
+                t["memory_injected"] = True
+            messages.append({"role": "user", "content": user})
+            msg_path = HOME / "prompts" / (t["id"] + "-messages.json")
+            try:
+                msg_path.parent.mkdir(parents=True, exist_ok=True)
+                msg_path.write_text(json.dumps(messages, ensure_ascii=False), encoding="utf-8")
+            except Exception as e:
+                return None, "failed to write bailian messages file: " + redact_secrets(str(e))[:300]
+            t["_bailian_prompt_file"] = str(msg_path)
+            cmd = [exe, "text", "chat", "--messages-file", str(msg_path),
+                   "--model", model, "--no-stream", "--output", "json", "--quiet",
+                   "--enable-search", "false", "--enable-thinking", "false",
+                   "--max-tokens", "1024", "--biz-from", "agent-bridge"]
+            return cmd, None
+        t["conversation"] = "tool"
+        t["memory_injected"] = False
+        cmd = [exe] + list(payload)
+        if "--output" not in cmd and "--output=json" not in cmd and "--output=text" not in cmd:
+            cmd += ["--output", "json"]
+        if "--quiet" not in cmd:
+            cmd += ["--quiet"]
         return cmd, None
     if agent == "doubao":
         drv = doubao_driver_path()
@@ -444,11 +1079,20 @@ def run_task(t):
     t["agent"] = agent
     if agent == "codex":
         return run_codex_appserver(t)
+    if agent == "devin":
+        t["_devin_sessions_before"] = sorted(devin_session_ids())
     cmd, err = build_cmd(t)
     if err:
         t.update(status="failed", error=err, finished_at=now())
+        _cleanup_devin_prompt(t)
+        memory_writeback(t)
         save_task(t); return
-    t.update(status="running", started_at=now(), command=" ".join(cmd[:-1]))
+    if agent in ("devin", "bailian"):
+        logged = ["<prompt-file>" if str(c).startswith(str(HOME / "prompts")) else c for c in cmd]
+        command = " ".join(logged)
+    else:
+        command = " ".join(cmd[:-1])
+    t.update(status="running", started_at=now(), command=command)
     save_task(t)
     try:
         env = agent_env(t)
@@ -456,7 +1100,9 @@ def run_task(t):
                                 stderr=subprocess.PIPE, text=True, cwd=t["cwd"],
                                 start_new_session=True, env=env)
     except Exception as e:
-        t.update(status="failed", error=str(e), finished_at=now()); save_task(t); return
+        t.update(status="failed", error=str(e), finished_at=now())
+        memory_writeback(t)
+        save_task(t); return
     t["proc"] = proc
     deadline = time.time() + t.get("timeout_s", 1800)
     stderr_lines = []
@@ -465,9 +1111,9 @@ def run_task(t):
             stderr_lines.append(redact_secrets(ln.rstrip())[:500])
     threading.Thread(target=drain_err, daemon=True).start()
     try:
-        if agent in ("gemini", "antigravity"):
-            # These CLIs take the prompt as an argument; closing stdin avoids
-            # gemini prepending piped stdin to the prompt.
+        if agent in ("gemini", "antigravity", "devin", "bailian"):
+            # These CLIs take the prompt as an argument or a prompt file; closing
+            # stdin avoids gemini prepending piped stdin and stops devin/bl waiting on it.
             proc.stdin.close()
         else:
             payload = t["prompt"]
@@ -553,6 +1199,15 @@ def run_task(t):
                 e = ev["error"]
                 msg = e.get("message") if isinstance(e, dict) else e
                 t["error"] = redact_secrets(str(msg))[:1000]
+        if agent == "bailian":
+            if ev.get("type") == "raw" and str(ev.get("text") or "").strip() in ("{", "}", "[", "]", ","):
+                got = None
+            else:
+                got = bailian_final_text(ev)
+            if isinstance(got, str) and got.strip() and got.strip() not in ("{", "}", "[", "]"):
+                final = redact_secrets(got)[:8000]
+            if isinstance(ev.get("usage"), dict):
+                t["usage"] = normalize_usage(ev["usage"])
         if agent == "antigravity":
             for k in ("response", "text", "output", "answer"):
                 if isinstance(ev.get(k), str) and ev[k].strip():
@@ -592,7 +1247,7 @@ def run_task(t):
         proc.wait(timeout=30)
     except Exception as e:
         t["error"] = redact_secrets(str(e))
-    if final is None and raw_lines and agent in ("grok", "gemini", "antigravity"):
+    if final is None and raw_lines and agent in ("grok", "gemini", "antigravity", "devin", "bailian"):
         buf = "\n".join(raw_lines).strip()
         if buf:
             try:
@@ -610,6 +1265,26 @@ def run_task(t):
                     if s and not s.startswith("{") and not s.startswith("}"):
                         final = s[:8000]
                         break
+            if final is None and agent == "devin":
+                text = "\n".join(ln for ln in raw_lines if ln.strip())
+                text = re.sub(r"\x1b\[[0-9;]*[A-Za-z]", "", text).strip()
+                if text:
+                    final = text[:8000]
+    if agent == "bailian" and raw_lines:
+        buf = "\n".join(raw_lines)
+        obj = _json_object(buf)
+        # Pretty-printed JSON is one object split across lines. A lone "}"
+        # must not replace the assistant text inside choices[].message.content.
+        if obj is not None:
+            got = bailian_final_text(obj)
+            if isinstance(got, str) and got.strip() and got.strip() not in ("{", "}", "[", "]"):
+                final = redact_secrets(got)[:8000]
+            if isinstance(obj, dict) and isinstance(obj.get("usage"), dict):
+                t["usage"] = normalize_usage(obj["usage"])
+        elif not final or str(final).strip() in ("{", "}", "[", "]"):
+            text = re.sub(r"\x1b\[[0-9;]*[A-Za-z]", "", buf).strip()
+            if text and text not in ("{", "}", "[", "]"):
+                final = redact_secrets(text)[:8000]
     rc = proc.returncode
     if t.get("cancelled"):
         t["status"] = "cancelled"
@@ -620,14 +1295,40 @@ def run_task(t):
     else:
         t["status"] = "failed"
         if not t.get("error"):
-            t["error"] = "\n".join(stderr_lines[-20:]) or f"exit code {rc}"
+            err_txt = "\n".join(stderr_lines[-20:])
+            if agent == "devin":
+                for ln in stderr_lines:
+                    if ln.strip().lower().startswith("error:"):
+                        err_txt = ln.strip()
+                        break
+            t["error"] = err_txt or f"exit code {rc}"
     t.update(exit_code=rc, final=final, finished_at=now(),
              git_changed=git_changed(t["cwd"]))
     if t.get("status") == "done" and not t.get("thread_id") and t.get("new_session_id"):
         t["thread_id"] = t["new_session_id"]
     if agent == "dsh":
         register_dsh_session(t.get("thread_id"))
+    if agent == "devin":
+        before = t.pop("_devin_sessions_before", None)
+        if t.get("resume_thread"):
+            if not t.get("thread_id"):
+                t["thread_id"] = t["resume_thread"]
+        else:
+            sid = devin_pick_session(t.get("cwd"), before, None)
+            if sid:
+                t["thread_id"] = sid
+        usage = devin_session_token_usage(t.get("thread_id"))
+        if usage and not t.get("usage"):
+            t["usage"] = usage
+        _cleanup_devin_prompt(t)
+    if agent == "bailian":
+        if t.get("conversation") == "simulated" or not t.get("thread_id"):
+            t["thread_id"] = t.get("resume_thread") or t.get("new_session_id") or t.get("thread_id")
+        if t.get("final"):
+            t["final"] = redact_secrets(t["final"])[:8000]
+        _cleanup_devin_prompt(t)
     t.pop("proc", None)
+    memory_writeback(t)
     save_task(t)
 
 def worker():
@@ -636,7 +1337,11 @@ def worker():
             nxt = QUEUE.pop(0) if QUEUE else None
         if nxt is None:
             time.sleep(0.5); continue
-        run_task(nxt)
+        try:
+            run_task(nxt)
+        finally:
+            _cleanup_devin_prompt(nxt)
+            memory_writeback(nxt)
 
 def ensure_worker():
     global WORKER_STARTED
@@ -791,6 +1496,170 @@ def parse_session(agent, path, max_messages=200):
             walk_messages(ev["data"], messages)
     return sid, messages[-max_messages:]
 
+def _devin_text_blocks(obj):
+    if isinstance(obj, str):
+        s = obj.strip()
+        if not s:
+            return ""
+        if s[0] in "[{":
+            try:
+                return _devin_text_blocks(json.loads(s))
+            except Exception:
+                return s
+        return s
+    if isinstance(obj, list):
+        parts = []
+        for item in obj:
+            if isinstance(item, str):
+                parts.append(item)
+            elif isinstance(item, dict):
+                for k in ("text", "content", "message", "body"):
+                    if k in item and item[k]:
+                        got = _devin_text_blocks(item[k])
+                        if got:
+                            parts.append(got)
+                            break
+        return "\n".join(p for p in parts if p).strip()
+    if isinstance(obj, dict):
+        for k in ("text", "content", "message", "body"):
+            if k in obj and obj[k]:
+                got = _devin_text_blocks(obj[k])
+                if got:
+                    return got
+    return ""
+
+def _devin_role(value):
+    s = str(value or "").strip().lower()
+    if s in ("user", "human"):
+        return "user"
+    if s in ("assistant", "model", "agent"):
+        return "assistant"
+    return None
+
+def _devin_message(obj):
+    if isinstance(obj, str):
+        s = obj.strip()
+        if s[:1] in "[{":
+            try:
+                return _devin_message(json.loads(s))
+            except Exception:
+                return None
+        return None
+    if isinstance(obj, list):
+        msgs = []
+        for item in obj:
+            got = _devin_message(item)
+            if got:
+                msgs.extend(got if isinstance(got, list) else [got])
+        return msgs or None
+    if not isinstance(obj, dict):
+        return None
+    role = _devin_role(obj.get("role") or obj.get("author") or obj.get("type") or obj.get("kind"))
+    text = _devin_text_blocks(obj)
+    if role and text:
+        return {"role": role, "text": text[:8000]}
+    for k in ("message", "chat_message", "payload", "data"):
+        if isinstance(obj.get(k), (dict, list, str)):
+            got = _devin_message(obj[k])
+            if got:
+                return got
+    return None
+
+def list_devin_sessions(limit=30):
+    con = _devin_db()
+    items = []
+    if con:
+        try:
+            rows = con.execute(
+                "select id, title, working_directory, model, created_at, last_activity_at, hidden "
+                "from sessions "
+                "order by coalesce(last_activity_at, created_at) desc limit ?",
+                (int(limit),)).fetchall()
+            for sid, title, cwd, model, created, updated, hidden in rows:
+                ts = updated or created or 0
+                if ts > 10_000_000_000:
+                    ts = int(ts / 1000)
+                items.append({"agent": "devin", "session_id": sid,
+                              "file": "sessions.db", "mtime": int(ts),
+                              "cwd": cwd, "model": model, "hidden": bool(hidden),
+                              "preview": (title or "")[:200]})
+        except Exception:
+            items = []
+        finally:
+            con.close()
+    return items[:limit]
+
+def read_devin_session(session_id):
+    con = _devin_db()
+    if not con:
+        return None
+    try:
+        row = con.execute("select id from sessions where id=?", (session_id,)).fetchone()
+        if not row:
+            return None
+        nodes = con.execute(
+            "select chat_message from message_nodes where session_id=? order by node_id",
+            (session_id,)).fetchall()
+    except Exception as e:
+        return {"agent": "devin", "session_id": session_id, "messages": [],
+                "error": redact_secrets(str(e))[:200]}
+    finally:
+        con.close()
+    msgs = []
+    unrecognized = 0
+    for (raw,) in nodes:
+        got = _devin_message(raw)
+        if isinstance(got, list):
+            msgs.extend(got)
+        elif isinstance(got, dict):
+            msgs.append(got)
+        elif raw and str(raw).strip():
+            unrecognized += 1
+    out = {"agent": "devin", "session_id": session_id, "messages": msgs[-200:]}
+    if unrecognized and not msgs:
+        out["note"] = "session exists but chat_message shape was not recognized; messages unavailable, not guessed"
+    return out
+
+def list_bailian_sessions(limit=30):
+    grouped = {}
+    with LOCK:
+        tasks = [dict(t) for t in TASKS.values() if canonical_agent(t.get("agent")) == "bailian"]
+    for t in tasks:
+        sid = t.get("thread_id") or t.get("resume_thread") or t.get("new_session_id")
+        if not sid:
+            continue
+        cur = grouped.get(sid)
+        if cur is None or (t.get("created_at") or "") >= (cur.get("created_at") or ""):
+            grouped[sid] = t
+    items = []
+    for sid, t in grouped.items():
+        items.append({"agent": "bailian", "session_id": sid,
+                      "file": "bridge-tasks", "mtime": t.get("finished_at") or t.get("created_at"),
+                      "cwd": t.get("cwd"), "model": t.get("model"),
+                      "conversation": t.get("conversation") or "simulated",
+                      "preview": redact_secrets(t.get("prompt") or "")[:200]})
+    items.sort(key=lambda it: str(it.get("mtime") or ""), reverse=True)
+    return items[:limit]
+
+def read_bailian_session(session_id):
+    turns = bailian_turns(session_id)
+    if not turns:
+        with LOCK:
+            known = any(
+                (t.get("thread_id") or t.get("resume_thread") or t.get("new_session_id")) == session_id
+                and canonical_agent(t.get("agent")) == "bailian"
+                for t in TASKS.values())
+        if not known:
+            return None
+    msgs = []
+    for t in turns:
+        if t.get("prompt"):
+            msgs.append({"role": "user", "text": redact_secrets(t["prompt"])[:8000]})
+        if t.get("final"):
+            msgs.append({"role": "assistant", "text": redact_secrets(t["final"])[:8000]})
+    return {"agent": "bailian", "session_id": session_id, "messages": msgs[-200:],
+            "conversation": "simulated", "note": BAILIAN_SESSION_NOTE}
+
 def list_sessions(agent, limit=30):
     if agent == "grok":
         return list_grok_sessions(limit)
@@ -798,6 +1667,10 @@ def list_sessions(agent, limit=30):
         return list_antigravity_sessions(limit)
     if agent == "doubao":
         return list_doubao_sessions(limit)
+    if agent == "devin":
+        return list_devin_sessions(limit)
+    if agent == "bailian":
+        return list_bailian_sessions(limit)
     items = []
     for f in session_files(agent)[:200]:
         sid, msgs = parse_session(agent, f, max_messages=20)
@@ -819,6 +1692,10 @@ def read_session(agent, session_id):
         return read_antigravity_session(session_id)
     if agent == "doubao":
         return read_doubao_session(session_id)
+    if agent == "devin":
+        return read_devin_session(session_id)
+    if agent == "bailian":
+        return read_bailian_session(session_id)
     for f in session_files(agent)[:500]:
         if session_id in f.name:
             sid, msgs = parse_session(agent, f)
@@ -1403,6 +2280,39 @@ def claude_usage():
         "latest_session": latest,
     }
 
+def devin_usage():
+    source = "devin auth status (plan/tier only) + ~/.local/share/devin/cli/sessions.db (local session rows)"
+    auth = devin_auth_summary()
+    quota = {"available": False,
+             "reason": "Devin CLI has no non-interactive quota or usage command (no `devin usage`). "
+                       "Plan and tier are read from `devin auth status` when present. "
+                       "Remaining credits are unavailable and are not guessed."}
+    info = {"source": source, "quota": quota, "auth": auth.get("auth"),
+            "logged_in": auth.get("logged_in"), "plan": auth.get("plan"), "tier": auth.get("tier")}
+    con = _devin_db()
+    if not con:
+        info["local_sessions"] = {"available": False, "reason": "sessions.db not found"}
+        return info
+    try:
+        count = con.execute("select count(*) from sessions").fetchone()[0]
+        latest = con.execute(
+            "select id, model, title, last_activity_at from sessions "
+            "order by coalesce(last_activity_at, created_at) desc limit 1").fetchone()
+    except Exception as e:
+        info["local_sessions"] = {"available": False, "reason": redact_secrets(str(e))[:300]}
+        return info
+    finally:
+        con.close()
+    latest_out = None
+    tokens = None
+    if latest:
+        latest_out = {"session_id": latest[0], "model": latest[1], "title": latest[2]}
+        tokens = devin_session_token_usage(latest[0])
+    info["local_sessions"] = {"available": True, "sessions": count, "latest": latest_out,
+                              "latest_tokens": tokens or {"available": False,
+                                  "reason": "session metadata has no numeric token fields"}}
+    return info
+
 def usage_summary():
     per_agent = {}
     with LOCK:
@@ -1420,7 +2330,9 @@ def usage_summary():
             "gemini": gemini_usage(),
             "antigravity": antigravity_usage(),
             "doubao": doubao_usage(),
-            "claude": claude_usage()}
+            "claude": claude_usage(),
+            "devin": devin_usage(),
+            "bailian": bailian_usage()}
 
 
 def archive_orca_sessions():
@@ -1783,7 +2695,7 @@ class Handler(BaseHTTPRequestHandler):
         if not self.authed():
             return self.send_json(401, {"error": "unauthorized"})
         if self.path == "/status":
-            # Agent version probes spawn 8 subprocesses (~3s); cache 10 min.
+            # Agent version probes spawn one subprocess per CLI (~3s); cache 10 min.
             if _AGENTS_CACHE["agents"] is not None and time.time() - _AGENTS_CACHE["t"] < 600:
                 agents = _AGENTS_CACHE["agents"]
                 with LOCK:
@@ -1807,6 +2719,45 @@ class Handler(BaseHTTPRequestHandler):
                     agents[name] = {"path": app, "version": doubao_app_version(app),
                                     "available": bool(app and drv and doubao_python()),
                                     "driver": drv,
+                                    "visibility": AGENT_VISIBILITY.get(name, "")}
+                    continue
+                if name == "devin":
+                    exe = agent_exe(name)
+                    ver = None
+                    if exe:
+                        try:
+                            r = subprocess.run([exe, "--version"], capture_output=True, text=True, timeout=10)
+                            ver = (r.stdout or r.stderr).strip().splitlines()[0] if (r.stdout or r.stderr).strip() else None
+                        except Exception:
+                            pass
+                    auth = devin_auth_summary()
+                    agents[name] = {"path": exe, "version": ver,
+                                    "available": bool(exe),
+                                    "logged_in": auth.get("logged_in"),
+                                    "auth": auth.get("auth"),
+                                    "plan": auth.get("plan"),
+                                    "tier": auth.get("tier"),
+                                    "visibility": AGENT_VISIBILITY.get(name, "")}
+                    continue
+                if name == "bailian":
+                    exe = agent_exe(name)
+                    ver = None
+                    if exe:
+                        try:
+                            r = subprocess.run([exe, "--version"], capture_output=True, text=True, timeout=15,
+                                               env=_bailian_env_no_proxy())
+                            lines = [ln.strip() for ln in ((r.stdout or "") + "\n" + (r.stderr or "")).splitlines() if ln.strip()]
+                            ver = next((ln for ln in lines if ln.lower().startswith("bl ")), lines[0] if lines else None)
+                        except Exception:
+                            pass
+                    auth = bailian_auth_summary()
+                    agents[name] = {"path": exe, "version": ver,
+                                    "available": bool(exe),
+                                    "logged_in": auth.get("logged_in"),
+                                    "auth": auth.get("auth"),
+                                    "mode": "tool",
+                                    "conversation": "simulated",
+                                    "chat_model_default": BAILIAN_CHAT_MODEL,
                                     "visibility": AGENT_VISIBILITY.get(name, "")}
                     continue
                 exe = agent_exe(name)
@@ -1935,7 +2886,7 @@ class Handler(BaseHTTPRequestHandler):
                  "cwd": cwd, "sandbox": sandbox, "model": data.get("model"),
                  "timeout_s": min(int(data.get("timeout_s") or 1800), 7200),
                  "created_at": now(), "events": []}
-            if agent in ("grok", "gemini", "claude", "doubao"):
+            if agent in ("grok", "gemini", "claude", "doubao", "bailian"):
                 t["new_session_id"] = str(uuid.uuid4())
             with LOCK:
                 TASKS[t["id"]] = t; QUEUE.append(t)

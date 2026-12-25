@@ -7,7 +7,7 @@ if [ $# -eq 0 ]; then
   echo "只允许 Muse 派 Codex 在这些目录里干活，别传整个家目录。"
   exit 1
 fi
-for a in codex codebuddy dsh grok gemini agy claude; do command -v $a >/dev/null && echo "found: $a" || echo "missing: $a (装了再重启桥即可；dsh 也可走 npx；豆包用桌面 App + doubao_driver.py)"; done
+for a in codex codebuddy dsh grok gemini agy claude devin bl; do command -v $a >/dev/null && echo "found: $a" || echo "missing: $a (装了再重启桥即可；dsh 也可走 npx；豆包用桌面 App + doubao_driver.py)"; done
 command -v python3 >/dev/null || { echo "没找到 python3"; exit 1; }
 ROOTS=()
 for d in "$@"; do ROOTS+=(--root "$d"); done

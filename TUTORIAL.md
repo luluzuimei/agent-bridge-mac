@@ -1,6 +1,6 @@
 # Agent Bridge Mac 完整使用教程
 
-让 Muse（或任何能发 HTTP 请求的 AI）远程操控你的 Mac：派活给 Codex / WorkBuddy / DeepSeek Harness / Grok / Gemini / Antigravity / 豆包桌面端 / Claude Code、读它们的历史对话、找文件拉回手机、截屏、**鼠标键盘直接操控**、**手机实时看屏幕点哪哪点**、锁屏休眠。手机上发一句话，电脑自己干活。
+让 Muse（或任何能发 HTTP 请求的 AI）远程操控你的 Mac：派活给 Codex / WorkBuddy / DeepSeek Harness / Grok / Gemini / Antigravity / 豆包桌面端 / Claude Code / Devin CLI、读它们的历史对话、找文件拉回手机、截屏、**鼠标键盘直接操控**、**手机实时看屏幕点哪哪点**、锁屏休眠。手机上发一句话，电脑自己干活。
 
 ## 一、它是什么
 
@@ -8,7 +8,7 @@
 
 ```
 手机 Muse ──HTTPS──> 你的服务器(nginx) ──SSH反向隧道──> Mac 桥(127.0.0.1:8810)
-                                                              ├─ 八个 Agent 派发（含豆包桌面端 / Claude Code）
+                                                              ├─ 九个 Agent 派发（含豆包桌面端 / Claude Code / Devin CLI）
                                                               ├─ 文件查找/读取/上传
                                                               ├─ 截屏 / 鼠标键盘操控 / 实时屏幕页
                                                               └─ 系统控制(音量/锁屏/休眠/剪贴板…)
@@ -18,7 +18,7 @@
 
 ## 二、准备
 
-- Mac（Apple Silicon/Intel 均可），装好要用的 Agent：Codex、WorkBuddy（codebuddy）、DeepSeek Harness（dsh）、Grok、Gemini CLI、Antigravity（agy）、豆包桌面 App、Claude Code CLI，装几个用几个
+- Mac（Apple Silicon/Intel 均可），装好要用的 Agent：Codex、WorkBuddy（codebuddy）、DeepSeek Harness（dsh）、Grok、Gemini CLI、Antigravity（agy）、豆包桌面 App、Claude Code CLI、Devin CLI，装几个用几个
 - 一台有公网 IP 的服务器（转发用，1 核 1G 就够），装 nginx
 - 鼠标键盘操控需要：`python3 -m venv ~/.agent-bridge/venv && ~/.agent-bridge/venv/bin/pip install pyobjc-framework-Quartz`
 - 系统设置 → 隐私与安全性 → **辅助功能**和**屏幕录制**，给终端/Python 授权（不授权点不动、截不了屏）
@@ -84,12 +84,12 @@ https://你的域名/agent-bridge/screen?t=你的token
 | 接口 | 说明 |
 |---|---|
 | `GET /health` | 健康检查（免鉴权） |
-| `GET /status` | 八个 agent 版本/可见性 + 任务列表 |
+| `GET /status` | 十个 agent 版本/可见性 + 任务列表（devin、bailian 含登录状态） |
 | `POST /tasks` | 派发任务 `{agent, cwd, prompt, sandbox}`，sandbox: read-only/workspace-write/full |
 | `GET /tasks/<id>` | 查任务状态和回复 |
 | `POST /tasks/<id>/reply` | 续同一会话追问 |
 | `POST /tasks/<id>/cancel` | 取消任务 |
-| `GET /sessions[?agent=]` | 历史对话列表（支持八个 agent，含 doubao/claude） |
+| `GET /sessions[?agent=]` | 历史对话列表（十个 agent，含 doubao/claude/devin/bailian） |
 | `GET /usage` | 用量 + 可查额度（查不到标注未知） |
 | `GET /find?q=关键词` | 按文件名找文件 |
 | `GET /file?path=` | 读文件（≤20MB，base64） |
