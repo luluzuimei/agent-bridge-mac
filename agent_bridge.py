@@ -187,7 +187,9 @@ def save_task(t):
 
 def public_task(t, events_tail=30):
     out = {k: v for k, v in t.items() if k not in ("proc", "events")}
-    out["events"] = t.get("events", [])[-events_tail:]
+    # events_tail=0 must mean no events: [-0:] would return the whole list,
+    # which made /status an 85MB response and hung the remote-control space.
+    out["events"] = t.get("events", [])[-events_tail:] if events_tail else []
     return out
 
 def git_changed(cwd):
@@ -1802,7 +1804,16 @@ class Handler(BaseHTTPRequestHandler):
                                 "available": bool(exe) or name == "dsh",
                                 "visibility": AGENT_VISIBILITY.get(name, "")}
             with LOCK:
-                tasks = [public_task(t, 0) for t in TASKS.values()]
+                recent = sorted(TASKS.values(),
+                                key=lambda t: t.get("created_at") or 0)[-30:]
+                tasks = []
+                for t in recent:
+                    pt = public_task(t, 0)
+                    for k in ("prompt", "final"):
+                        v = pt.get(k)
+                        if isinstance(v, str) and len(v) > 2000:
+                            pt[k] = v[:2000] + "…[truncated in /status]"
+                    tasks.append(pt)
             return self.send_json(200, {"ok": True, "agents": agents,
                                         "roots": [str(r) for r in ROOTS], "tasks": tasks})
         parsed = urlparse(self.path)
