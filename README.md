@@ -20,7 +20,7 @@
 手机 / AI 助手 ──HTTPS──> 你的服务器 nginx /agent-bridge/ ──SSH反向隧道──> Mac 127.0.0.1:8810 桥服务 ──> 十个 Agent（含豆包桌面端 / Claude Code CLI / Devin CLI / 百炼 CLI）
 ```
 
-桥服务是零依赖 Python 标准库实现，Bearer Token 鉴权，任务记录落盘。每个 Agent 有自己的 worker：不同 Agent 并行，同一个 Agent 按入队顺序串行。HTTP 接口不变。重启时，磁盘上仍是 `queued` 的任务按创建时间重新入队；`running` 表示上次进程已经不在，记为 `interrupted`。所以重启生产桥要等没有 `running` 的任务，排队中的任务不会丢。
+桥服务是零依赖 Python 标准库实现，Bearer Token 鉴权，任务记录落盘。每个任务单独一个线程和 CLI 进程：不同 Agent 并行，同一个 Agent 的多个新任务也并行，各自独立会话。只有续聊同一会话的 `reply` 按提交顺序执行，避免后一轮盖过前一轮。HTTP 接口不变。重启时，磁盘上仍是 `queued` 的任务会重新开始（同一会话的 reply 仍按创建时间排队）；`running` 表示上次进程已经不在，记为 `interrupted`。所以重启生产桥要等没有 `running` 的任务，排队中的任务不会丢。豆包桌面端只有一个窗口，两个驱动进程可能抢同一个界面，这是 App 的限制，桥不再为此把别的任务串行化。
 
 ## 快速开始
 

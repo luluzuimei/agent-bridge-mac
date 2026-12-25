@@ -738,10 +738,11 @@ TOKEN = load_token()
 ROOTS = []
 TASKS = {}
 LOCK = threading.Lock()
-# One FIFO queue and one worker thread per agent. Different agents run at the
-# same time; a second task for the same agent waits until the first returns.
-QUEUES = {}
-WORKERS_STARTED = set()
+# Every task starts its own thread and CLI process, including several tasks for
+# one agent. A reply that continues the same session waits until earlier work
+# on that session finishes, so turns stay in order. New tasks do not wait.
+SESSION_QUEUES = {}  # resume_thread -> replies not started yet
+SESSION_BUSY = {}    # resume_thread -> id of the reply that is running
 MEMORY_LOCK = threading.Lock()
 
 def now():
@@ -1348,48 +1349,82 @@ def run_task(t):
     memory_writeback(t)
     save_task(t)
 
+def _session_key(t):
+    """Replies carry resume_thread. New tasks do not, so they never share a queue."""
+    if not isinstance(t, dict):
+        return ""
+    return str(t.get("resume_thread") or "").strip()
+
+def _start_task_thread(t):
+    threading.Thread(target=_run_task_thread, args=(t,), name="bridge-%s" % t["id"], daemon=True).start()
+
+def _run_task_thread(t):
+    try:
+        if t.get("cancelled") or t.get("status") == "cancelled":
+            if t.get("status") != "cancelled":
+                t["status"] = "cancelled"
+                t.setdefault("finished_at", now())
+                save_task({k: v for k, v in t.items() if k != "proc"})
+            return
+        run_task(t)
+    finally:
+        _cleanup_devin_prompt(t)
+        memory_writeback(t)
+        _advance_session(t)
+
+def _advance_session(finished):
+    """Start the next reply on this session. Skip replies cancelled while they waited."""
+    key = _session_key(finished)
+    if not key:
+        return
+    skipped = []
+    nxt = None
+    with LOCK:
+        if SESSION_BUSY.get(key) != finished.get("id"):
+            return
+        q = SESSION_QUEUES.get(key) or []
+        while q:
+            cand = q.pop(0)
+            if cand.get("cancelled") or cand.get("status") == "cancelled":
+                if cand.get("status") != "cancelled":
+                    cand["status"] = "cancelled"
+                    cand.setdefault("finished_at", now())
+                skipped.append(cand)
+                continue
+            nxt = cand
+            break
+        if nxt:
+            SESSION_BUSY[key] = nxt["id"]
+        else:
+            SESSION_BUSY.pop(key, None)
+            SESSION_QUEUES.pop(key, None)
+    for cand in skipped:
+        save_task({k: v for k, v in cand.items() if k != "proc"})
+    if nxt:
+        _start_task_thread(nxt)
+
 def enqueue_task(t):
-    """Park a task on its agent queue and start that agent's worker. Caller has filled the task dict."""
+    """Start a task immediately. A reply waits only when that same session is already busy."""
     agent = canonical_agent(t.get("agent") or "codex")
     t["agent"] = agent
+    key = _session_key(t)
+    start_now = False
     with LOCK:
         TASKS[t["id"]] = t
-        QUEUES.setdefault(agent, []).append(t)
+        if key and (SESSION_BUSY.get(key) or SESSION_QUEUES.get(key)):
+            SESSION_QUEUES.setdefault(key, []).append(t)
+        else:
+            if key:
+                SESSION_BUSY[key] = t["id"]
+            start_now = True
     save_task(t)
-    ensure_worker(agent)
-
-def worker(agent):
-    """Run this agent's queue one task at a time. Other agents have their own threads."""
-    while True:
-        with LOCK:
-            q = QUEUES.get(agent) or []
-            nxt = q.pop(0) if q else None
-        if nxt is None:
-            time.sleep(0.5)
-            continue
-        if nxt.get("cancelled") or nxt.get("status") == "cancelled":
-            if nxt.get("status") != "cancelled":
-                nxt["status"] = "cancelled"
-                nxt.setdefault("finished_at", now())
-                save_task({k: v for k, v in nxt.items() if k != "proc"})
-            continue
-        try:
-            run_task(nxt)
-        finally:
-            _cleanup_devin_prompt(nxt)
-            memory_writeback(nxt)
-
-def ensure_worker(agent):
-    agent = canonical_agent(agent or "codex")
-    with LOCK:
-        if agent in WORKERS_STARTED:
-            return
-        WORKERS_STARTED.add(agent)
-    threading.Thread(target=worker, args=(agent,), name="bridge-%s" % agent, daemon=True).start()
+    if start_now:
+        _start_task_thread(t)
 
 def restore_persisted_tasks():
-    """Reload task files. Queued tasks go back on their agent queues. A running task
-    belonged to a process that is gone, so it is marked interrupted."""
+    """Reload task files. Queued tasks start again. Replies to one session stay in
+    created_at order and only the oldest starts now. A running task belonged to a
+    process that is gone, so it is marked interrupted."""
     pending = []
     if not TASKS_DIR.is_dir():
         return 0
@@ -1408,15 +1443,20 @@ def restore_persisted_tasks():
         if t.get("status") == "queued" and not t.get("cancelled"):
             pending.append(t)
     pending.sort(key=lambda item: (item.get("created_at") or "", item.get("id") or ""))
-    agents = []
-    for t in pending:
-        agent = canonical_agent(t.get("agent") or "codex")
-        t["agent"] = agent
-        with LOCK:
-            QUEUES.setdefault(agent, []).append(t)
-        agents.append(agent)
-    for agent in dict.fromkeys(agents):
-        ensure_worker(agent)
+    starters = []
+    with LOCK:
+        for t in pending:
+            agent = canonical_agent(t.get("agent") or "codex")
+            t["agent"] = agent
+            key = _session_key(t)
+            if key and (SESSION_BUSY.get(key) or SESSION_QUEUES.get(key)):
+                SESSION_QUEUES.setdefault(key, []).append(t)
+            else:
+                if key:
+                    SESSION_BUSY[key] = t["id"]
+                starters.append(t)
+    for t in starters:
+        _start_task_thread(t)
     return len(pending)
 
 def allowed_cwd(cwd):
@@ -3005,12 +3045,12 @@ def main():
             sys.exit(f"root not a directory: {r}")
         ROOTS.append(p)
     TASKS_DIR.mkdir(parents=True, exist_ok=True)
-    # Queued tasks are put back on the per-agent queues. Running tasks cannot
-    # be resumed: their CLI process died with the previous bridge.
+    # Queued tasks start again. Replies to one session stay ordered. Running
+    # tasks cannot be resumed: their CLI process died with the previous bridge.
     restored = restore_persisted_tasks()
     srv = ThreadingHTTPServer(("127.0.0.1", args.port), Handler)
     print(f"agent-bridge listening on http://127.0.0.1:{args.port}")
-    print(f"restored {restored} queued task(s) onto per-agent workers")
+    print(f"restored {restored} queued task(s); each task runs concurrently")
     print("allowed roots:", ", ".join(str(r) for r in ROOTS))
     print(f"token file: {TOKEN_FILE}  (copy with: tr -d '\\n' < {TOKEN_FILE} | pbcopy)")
     srv.serve_forever()
