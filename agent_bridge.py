@@ -620,9 +620,18 @@ def _memory_marker(task_id):
     return "<!-- bridge-task:%s -->" % task_id
 
 def memory_writeback(t):
-    """Append the shared-library log, project page, and handoff, then commit locally. Never pushes."""
-    if not isinstance(t, dict) or t.get("_memory_written"):
+    """Append the shared-library log, project page, and handoff, then commit locally. Never pushes.
+
+    One lock covers every agent: parallel workers must not interleave git add/commit.
+    """
+    if not isinstance(t, dict):
         return
+    with MEMORY_LOCK:
+        if t.get("_memory_written"):
+            return
+        _memory_writeback_body(t)
+
+def _memory_writeback_body(t):
     agent = canonical_agent(t.get("agent") or "")
     if agent not in ("devin", "bailian"):
         return
@@ -729,8 +738,11 @@ TOKEN = load_token()
 ROOTS = []
 TASKS = {}
 LOCK = threading.Lock()
-QUEUE = []
-WORKER_STARTED = False
+# One FIFO queue and one worker thread per agent. Different agents run at the
+# same time; a second task for the same agent waits until the first returns.
+QUEUES = {}
+WORKERS_STARTED = set()
+MEMORY_LOCK = threading.Lock()
 
 def now():
     return time.strftime("%Y-%m-%dT%H:%M:%S%z")
@@ -1077,6 +1089,11 @@ def register_dsh_session(session_id):
 def run_task(t):
     agent = canonical_agent(t.get("agent") or "codex")
     t["agent"] = agent
+    if t.get("cancelled") or t.get("status") == "cancelled":
+        t["status"] = "cancelled"
+        t.setdefault("finished_at", now())
+        save_task({k: v for k, v in t.items() if k != "proc"})
+        return
     if agent == "codex":
         return run_codex_appserver(t)
     if agent == "devin":
@@ -1331,23 +1348,76 @@ def run_task(t):
     memory_writeback(t)
     save_task(t)
 
-def worker():
+def enqueue_task(t):
+    """Park a task on its agent queue and start that agent's worker. Caller has filled the task dict."""
+    agent = canonical_agent(t.get("agent") or "codex")
+    t["agent"] = agent
+    with LOCK:
+        TASKS[t["id"]] = t
+        QUEUES.setdefault(agent, []).append(t)
+    save_task(t)
+    ensure_worker(agent)
+
+def worker(agent):
+    """Run this agent's queue one task at a time. Other agents have their own threads."""
     while True:
         with LOCK:
-            nxt = QUEUE.pop(0) if QUEUE else None
+            q = QUEUES.get(agent) or []
+            nxt = q.pop(0) if q else None
         if nxt is None:
-            time.sleep(0.5); continue
+            time.sleep(0.5)
+            continue
+        if nxt.get("cancelled") or nxt.get("status") == "cancelled":
+            if nxt.get("status") != "cancelled":
+                nxt["status"] = "cancelled"
+                nxt.setdefault("finished_at", now())
+                save_task({k: v for k, v in nxt.items() if k != "proc"})
+            continue
         try:
             run_task(nxt)
         finally:
             _cleanup_devin_prompt(nxt)
             memory_writeback(nxt)
 
-def ensure_worker():
-    global WORKER_STARTED
-    if not WORKER_STARTED:
-        threading.Thread(target=worker, daemon=True).start()
-        WORKER_STARTED = True
+def ensure_worker(agent):
+    agent = canonical_agent(agent or "codex")
+    with LOCK:
+        if agent in WORKERS_STARTED:
+            return
+        WORKERS_STARTED.add(agent)
+    threading.Thread(target=worker, args=(agent,), name="bridge-%s" % agent, daemon=True).start()
+
+def restore_persisted_tasks():
+    """Reload task files. Queued tasks go back on their agent queues. A running task
+    belonged to a process that is gone, so it is marked interrupted."""
+    pending = []
+    if not TASKS_DIR.is_dir():
+        return 0
+    for f in TASKS_DIR.glob("*.json"):
+        try:
+            t = json.loads(f.read_text())
+        except Exception:
+            continue
+        if not isinstance(t, dict) or not t.get("id"):
+            continue
+        if t.get("status") == "running":
+            t["error"] = "bridge restarted while task was running"
+            t["status"] = "interrupted"
+            save_task(t)
+        TASKS[t["id"]] = t
+        if t.get("status") == "queued" and not t.get("cancelled"):
+            pending.append(t)
+    pending.sort(key=lambda item: (item.get("created_at") or "", item.get("id") or ""))
+    agents = []
+    for t in pending:
+        agent = canonical_agent(t.get("agent") or "codex")
+        t["agent"] = agent
+        with LOCK:
+            QUEUES.setdefault(agent, []).append(t)
+        agents.append(agent)
+    for agent in dict.fromkeys(agents):
+        ensure_worker(agent)
+    return len(pending)
 
 def allowed_cwd(cwd):
     try:
@@ -2888,9 +2958,7 @@ class Handler(BaseHTTPRequestHandler):
                  "created_at": now(), "events": []}
             if agent in ("grok", "gemini", "claude", "doubao", "bailian"):
                 t["new_session_id"] = str(uuid.uuid4())
-            with LOCK:
-                TASKS[t["id"]] = t; QUEUE.append(t)
-            save_task(t); ensure_worker()
+            enqueue_task(t)
             return self.send_json(202, public_task(t, 0))
         parts = self.path.split("/")
         if len(parts) == 4 and parts[1] == "tasks":
@@ -2921,9 +2989,7 @@ class Handler(BaseHTTPRequestHandler):
                       "timeout_s": min(int(data.get("timeout_s") or 1800), 7200),
                       "created_at": now(), "events": [],
                       "resume_thread": t["thread_id"], "parent": tid}
-                with LOCK:
-                    TASKS[nt["id"]] = nt; QUEUE.append(nt)
-                save_task(nt); ensure_worker()
+                enqueue_task(nt)
                 return self.send_json(202, public_task(nt, 0))
         return self.send_json(404, {"error": "not found"})
 
@@ -2939,19 +3005,12 @@ def main():
             sys.exit(f"root not a directory: {r}")
         ROOTS.append(p)
     TASKS_DIR.mkdir(parents=True, exist_ok=True)
-    # Reload past tasks so reply/resume keeps working across bridge restarts.
-    for f in TASKS_DIR.glob("*.json"):
-        try:
-            t = json.loads(f.read_text())
-        except Exception:
-            continue
-        if t.get("status") in ("queued", "running"):
-            t["error"] = "bridge restarted while task was " + t["status"]
-            t["status"] = "interrupted"
-            save_task(t)
-        TASKS[t["id"]] = t
+    # Queued tasks are put back on the per-agent queues. Running tasks cannot
+    # be resumed: their CLI process died with the previous bridge.
+    restored = restore_persisted_tasks()
     srv = ThreadingHTTPServer(("127.0.0.1", args.port), Handler)
     print(f"agent-bridge listening on http://127.0.0.1:{args.port}")
+    print(f"restored {restored} queued task(s) onto per-agent workers")
     print("allowed roots:", ", ".join(str(r) for r in ROOTS))
     print(f"token file: {TOKEN_FILE}  (copy with: tr -d '\\n' < {TOKEN_FILE} | pbcopy)")
     srv.serve_forever()
